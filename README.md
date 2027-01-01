@@ -7,8 +7,9 @@ Jogo de Bingo multiplayer P2P em tempo real rodando diretamente no navegador com
 - **Salas em tempo real via PeerJS**: crie uma sala com código curto ou link direto (`?sala=CODIGO`) sem precisar de servidor próprio.
 - **Dono da Sala (Apresentador) + Jogador**: o dono da sala sorteia os números (manual ou automático a cada 5s / 8s) e também pode pegar uma cartela para jogar junto.
 - **Notificações instantâneas**: ao sortear um número, todos os jogadores recebem banner animado, aviso sonoro sintetizado em Web Audio API (com destaque se o número está na cartela) e opção de notificação do navegador.
-- **Cena 3D em WebGL2, sem bibliotecas**: globo de sorteio com física das 75 bolas, bola sorteada que desce a rampa até a bandeja, bola 3D na aba Cartela, troféu na vitória e marcadores que caem na cartela. Arraste para girar a câmera.
+- **Cena 3D em WebGL2, sem bibliotecas**: globo de sorteio com física das 75 bolas, bola 3D na aba Cartela, troféu na vitória e marcadores que caem na cartela. Arraste para girar a câmera.
 - **Mesa completa no computador**: a partir de 1024 px, globo, cartela, painel e jogadores ficam lado a lado. No celular são abas ao alcance do polegar, e a cartela encolhe para o botão BINGO! nunca depender de rolagem.
+- **Trilho da bola sorteada**: a bola sai do meio das outras pela boca do globo, rola por uma espiral de latão com o número escondido e só o revela ao cair no copo, ao mesmo tempo em todos os aparelhos (`src/scene/track.rs`).
 - **Marcadores 3D sobre a cartela**: ficha, bola, moeda, feijão ou carimbo, que caem, quicam e fazem sombra no papel (`src/scene/marks.rs`). A escolha fica guardada no aparelho (`src/marker.rs`); sem WebGL2, entram versões em CSS.
 - **"Pela boa"**: quando falta um número, a casa fica destacada e a lista de jogadores mostra quem está mais perto.
 - **Marcação manual validada**: o jogador clica para marcar sua cartela; o motor em WebAssembly impede marcar números que ainda não foram sorteados e valida o Bingo (Linha/Coluna/Diagonal ou Cartela Cheia).

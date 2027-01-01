@@ -715,7 +715,7 @@ input,
 
 .scene-globe {
   max-width: 420px;
-  aspect-ratio: 1 / 0.9;
+  aspect-ratio: 1;
 }
 
 .scene-globe .scene-canvas,

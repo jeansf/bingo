@@ -77,6 +77,15 @@ pub fn play_tick_sound(muted: bool, progress: f32) {
     play_tone(freq, 0.0, 0.045, 0.055, OscillatorType::Triangle);
 }
 
+/// Estalo curto da bola passando pelas emendas do trilho, cada vez mais grave.
+pub fn play_rail_sound(muted: bool, progress: f32) {
+    if muted {
+        return;
+    }
+    let freq = 1250.0 - progress.clamp(0.0, 1.0) * 500.0;
+    play_tone(freq, 0.0, 0.03, 0.03, OscillatorType::Triangle);
+}
+
 pub fn play_mark_sound(muted: bool, marked: bool) {
     if muted {
         return;

@@ -120,7 +120,7 @@ pub fn render() {
     with_app_ref(|app| {
         render_toasts(app);
         attach_scene(app);
-    attach_marks(app);
+        attach_marks(app);
     });
 }
 
@@ -168,6 +168,10 @@ fn attach_scene(app: &App) {
         mode,
         drawn: app.drawn_numbers.clone(),
         rolling: app.is_rolling,
+        on_rail: app
+            .rail_ball
+            .filter(|_| app.is_rolling)
+            .map(|(num, since)| (num, ((js_sys::Date::now() - since) / 1000.0).max(0.0) as f32)),
         winning,
     });
 }
@@ -894,6 +898,7 @@ fn build_scene_rail(app: &App, mode: scene::Mode, recent_slots: &str, animate_ba
         Some(n) if on_card => (format!("{} {}", letter_for(n), n), "Você tem!"),
         Some(n) if app.my_card.is_some() => (format!("{} {}", letter_for(n), n), "Não tem"),
         Some(n) => (format!("{} {}", letter_for(n), n), ""),
+        None if app.rail_ball.is_some() && app.is_rolling => ("No trilho".to_string(), "Qual será?"),
         None if app.is_rolling => ("Girando".to_string(), "Lá vem bola"),
         None => ("Tudo pronto".to_string(), "Falta a 1ª bola"),
     };
@@ -1353,6 +1358,7 @@ fn build_caller_panel(app: &App, animate_ball: bool) -> String {
 
     let label = match app.current_number.filter(|_| !app.is_rolling) {
         Some(n) => format!("Saiu {} {}", letter_for(n), n),
+        None if app.rail_ball.is_some() && app.is_rolling => "Bola no trilho".to_string(),
         None if app.is_rolling => "Girando o globo".to_string(),
         None => "Globo carregado".to_string(),
     };

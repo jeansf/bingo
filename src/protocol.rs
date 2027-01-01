@@ -90,6 +90,9 @@ pub enum HostToClient {
     },
     DrawRolling {
         duration_ms: u32,
+        /// A bola que vai descer pelo trilho; só é anunciada em `NumberDrawn`.
+        #[serde(default)]
+        number: Option<u8>,
     },
     NumberDrawn {
         number: u8,

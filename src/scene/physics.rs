@@ -30,6 +30,8 @@ pub struct Drum {
     pub angle: f32,
     pub omega: f32,
     pub spinning: bool,
+    /// Bola a caminho da boca do globo, no fundo.
+    pub leaving: Option<u8>,
     acc: f32,
     rest_steps: u32,
     rng: u32,
@@ -42,6 +44,7 @@ impl Drum {
             angle: 0.0,
             omega: 0.0,
             spinning: false,
+            leaving: None,
             acc: 0.0,
             rest_steps: 0,
             rng: seed | 1,
@@ -86,11 +89,12 @@ impl Drum {
     pub fn take(&mut self, num: u8) -> Option<Ball> {
         let i = self.balls.iter().position(|b| b.num == num)?;
         self.rest_steps = 0;
+        self.leaving = None;
         Some(self.balls.swap_remove(i))
     }
 
     pub fn is_calm(&self) -> bool {
-        !self.spinning && self.omega.abs() < 0.01 && self.rest_steps > REST_STEPS
+        !self.spinning && self.leaving.is_none() && self.omega.abs() < 0.01 && self.rest_steps > REST_STEPS
     }
 
     /// Assenta as bolas instantaneamente, para a cena já abrir arrumada.
@@ -145,6 +149,15 @@ impl Drum {
                 let (left, right) = self.balls.split_at_mut(j);
                 let (a, b) = (&mut left[i], &mut right[0]);
 
+                // A sorteada abre caminho: as outras é que se afastam.
+                if let Some(num) = self.leaving.filter(|&l| l == a.num || l == b.num) {
+                    let away = normal * (2.0 * BALL_R - dist);
+                    let (other, away) = if num == a.num { (b, away) } else { (a, -away) };
+                    other.pos += away * 0.5;
+                    other.vel += away * 4.0;
+                    continue;
+                }
+
                 let push = normal * ((2.0 * BALL_R - dist) * 0.4);
                 a.pos -= push;
                 b.pos += push;
@@ -179,6 +192,10 @@ impl Drum {
             let kick = if stirring { self.rand() } else { 1.0 };
             let side = if stirring { self.rand() - 0.5 } else { 0.0 };
             let b = &mut self.balls[i];
+            if self.leaving == Some(b.num) {
+                let wanted = (v3(0.0, BALL_R - 1.0, 0.0) - b.pos) * 10.0;
+                b.vel = b.vel.lerp(wanted, 0.2);
+            }
             b.pos += b.vel * STEP;
             let r = b.pos.len();
             if r > limit {
@@ -263,6 +280,26 @@ mod tests {
         }
         assert!(highest > 0.5, "só chegou a {highest}");
         assert!(!d.is_calm());
+    }
+
+    #[test]
+    fn leaving_ball_reaches_the_mouth_through_the_pile() {
+        let mut d = Drum::new(21);
+        d.set_remaining(&[]);
+        d.spinning = true;
+        (0..200).for_each(|_| d.step());
+        for num in [1, 30, 75] {
+            d.spinning = false;
+            d.leaving = Some(num);
+            for _ in 0..(super::super::PULL_SECS / STEP) as u32 {
+                d.step();
+                assert_contained(&d);
+            }
+            let b = d.take(num).expect("ainda está no globo");
+            let off = (b.pos - v3(0.0, BALL_R - 1.0, 0.0)).len();
+            assert!(off < 0.1, "bola {num} parou a {off} da boca");
+            assert!(d.leaving.is_none());
+        }
     }
 
     #[test]

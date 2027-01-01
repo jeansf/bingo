@@ -84,6 +84,26 @@ pub fn torus(tube: f32, arc: f32, segments: u16, sides: u16) -> Mesh {
     m
 }
 
+/// Um tubo redondo por caminho. Os caminhos não podem ser verticais.
+pub fn tubes(paths: &[Vec<V3>], radius: f32, sides: u16) -> Mesh {
+    let mut m = Mesh::default();
+    for path in paths {
+        let base = (m.vertices.len() / 6) as u16;
+        for i in 0..path.len() {
+            let t = (path[(i + 1).min(path.len() - 1)] - path[i.max(1) - 1]).normalized();
+            let side = v3(0.0, 1.0, 0.0).cross(t).normalized();
+            let up = t.cross(side);
+            for k in 0..=sides {
+                let (sa, ca) = (k as f32 / sides as f32 * TAU).sin_cos();
+                let n = side * ca + up * sa;
+                m.push(path[i] + n * radius, n);
+            }
+        }
+        m.stitch(base, sides, path.len() as u16 - 1);
+    }
+    m
+}
+
 /// Sólido de revolução em torno de Y. O perfil `(raio, y)` vai de cima para baixo.
 /// `smooth` suaviza as normais entre segmentos; sem ele as quinas ficam vivas.
 pub fn lathe(profile: &[(f32, f32)], smooth: bool, segments: u16) -> Mesh {
@@ -181,6 +201,7 @@ mod tests {
             lathe(&[(0.0, 1.0), (1.0, 0.8), (0.5, 0.0)], true, 48),
             lathe(&[(1.0, 1.0), (1.0, 0.0)], false, 48),
             trough(0.1),
+            tubes(&[vec![V3::ZERO, v3(1.0, 0.1, 0.0), v3(1.5, 0.0, 1.0)]], 0.02, 8),
             ground(),
         ];
         for (k, m) in all.iter().enumerate() {

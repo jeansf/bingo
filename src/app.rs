@@ -173,6 +173,8 @@ pub struct App {
     pub auto_draw_secs: u32, // 0 = manual, 5 or 8 = auto
     pub auto_draw_gen: u64,
     pub is_rolling: bool,
+    /// Bola no trilho e o instante (ms) em que saiu do globo. Só vale com `is_rolling`.
+    pub rail_ball: Option<(u8, f64)>,
     pub roll_gen: u64,
     pub unseen_card_hit: bool,
     pub marker: Marker,
@@ -264,6 +266,7 @@ pub fn init_app() -> Rc<RefCell<App>> {
         auto_draw_secs: 0,
         auto_draw_gen: 0,
         is_rolling: false,
+        rail_ball: None,
         roll_gen: 0,
         unseen_card_hit: false,
         marker: Marker::load(),
@@ -1381,18 +1384,25 @@ impl App {
             return;
         };
 
-        // Random suspense duration between 1100ms and 2450ms
-        let duration_ms = 1100 + (js_sys::Math::random() * 1350.0).floor() as u32;
+        // O globo mistura por 1,2 a 2s e então solta a bola no trilho.
+        let mix_ms = 1200 + (js_sys::Math::random() * 800.0).floor() as u32;
+        let duration_ms = mix_ms + crate::scene::RAIL_MS;
         self.is_rolling = true;
+        self.rail_ball = None;
         self.roll_gen += 1;
         let gen = self.roll_gen;
 
-        self.broadcast(&HostToClient::DrawRolling { duration_ms });
+        self.broadcast(&HostToClient::DrawRolling {
+            duration_ms,
+            number: Some(target_num),
+        });
 
         audio::play_tick_sound(self.muted, 0.0);
         render_now();
 
-        schedule_roll_step(gen, js_sys::Date::now(), duration_ms, Some(target_num));
+        let now = js_sys::Date::now();
+        schedule_rail(gen, now, duration_ms, target_num);
+        schedule_roll_step(gen, now, duration_ms, Some(target_num));
     }
 
     fn finish_host_draw(&mut self, num: u8) {
@@ -1997,12 +2007,17 @@ fn handle_client_incoming_message(raw: &str) {
                     },
                 );
             }
-            HostToClient::DrawRolling { duration_ms } => {
+            HostToClient::DrawRolling { duration_ms, number } => {
                 app.is_rolling = true;
+                app.rail_ball = None;
                 app.roll_gen += 1;
                 let gen = app.roll_gen;
                 audio::play_tick_sound(app.muted, 0.0);
-                schedule_roll_step(gen, js_sys::Date::now(), duration_ms, None);
+                let now = js_sys::Date::now();
+                if let Some(num) = number.filter(|n| (1..=75).contains(n)) {
+                    schedule_rail(gen, now, duration_ms, num);
+                }
+                schedule_roll_step(gen, now, duration_ms, None);
             }
             HostToClient::NumberDrawn {
                 number,
@@ -2074,6 +2089,20 @@ fn schedule_net_tick(gen: u64, delay_ms: i32) {
     });
 }
 
+/// Solta a bola no trilho a tempo de ela chegar ao copo junto com o anúncio.
+fn schedule_rail(gen: u64, started_ms: f64, total_ms: u32, num: u8) {
+    let mix_ms = total_ms.saturating_sub(crate::scene::RAIL_MS);
+    schedule_timeout(mix_ms as i32, move || {
+        with_app(|app| {
+            if app.roll_gen == gen && app.is_rolling {
+                // O instante previsto, e não o de agora: o timer pode ter atrasado.
+                app.rail_ball = Some((num, started_ms + mix_ms as f64));
+                render_now();
+            }
+        });
+    });
+}
+
 /// Ritmo de "giro do globo". Usa o relógio de verdade: em aba de fundo os timers são
 /// espaçados pelo navegador e contar passos fazia o sorteio demorar mais de 10s.
 fn schedule_roll_step(gen: u64, started_ms: f64, total_ms: u32, target_num: Option<u8>) {
@@ -2105,7 +2134,10 @@ fn schedule_roll_step(gen: u64, started_ms: f64, total_ms: u32, target_num: Opti
                 }
                 _ => {}
             }
-            audio::play_tick_sound(app.muted, progress);
+            match app.rail_ball {
+                Some(_) => audio::play_rail_sound(app.muted, progress),
+                None => audio::play_tick_sound(app.muted, progress),
+            }
             true
         })
         .unwrap_or(false);
@@ -2116,7 +2148,9 @@ fn schedule_roll_step(gen: u64, started_ms: f64, total_ms: u32, target_num: Opti
 }
 
 fn schedule_auto_draw(secs: u32, gen: u64) {
-    schedule_timeout((secs * 1000) as i32, move || {
+    // O intervalo é entre bolas soltas; a viagem pelo trilho já faz parte dele.
+    let wait_ms = (secs * 1000).saturating_sub(crate::scene::RAIL_MS);
+    schedule_timeout(wait_ms as i32, move || {
         with_app(|app| {
             if app.role == Role::Host
                 && app.phase == GamePhase::Playing

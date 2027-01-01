@@ -7,6 +7,7 @@ pub mod marks;
 mod math;
 mod mesh;
 mod physics;
+mod track;
 
 use std::cell::{Cell, RefCell};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
@@ -21,6 +22,7 @@ use gl::{
 };
 use math::{ease_out, look_at, mat_mul, perspective, smoothstep, trs, v3, Quat, V3};
 use physics::{Drum, BALL_R};
+use track::Track;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -38,8 +40,13 @@ pub struct SceneInput {
     pub mode: Mode,
     pub drawn: Vec<u8>,
     pub rolling: bool,
+    /// Bola que já saiu do globo mas ainda não foi anunciada, e há quantos segundos.
+    pub on_rail: Option<(u8, f32)>,
     pub winning: Vec<u8>,
 }
+
+/// Quanto tempo antes do anúncio a bola é solta do globo.
+pub const RAIL_MS: u32 = 2800;
 
 const SPHERE: usize = 0;
 const WIRE: usize = 1;
@@ -47,28 +54,55 @@ const ROD: usize = 2;
 const DISC: usize = 3;
 const FUNNEL: usize = 4;
 const TROUGH: usize = 5;
-const CUP: usize = 6;
+const CUP_RING: usize = 6;
 const GROUND: usize = 7;
 const TROPHY: usize = 8;
 const HANDLE: usize = 9;
 const POST: usize = 10;
+const RAIL: usize = 11;
 
-const DRUM_CENTER: V3 = v3(0.0, 1.42, 0.0);
+const DRUM_CENTER: V3 = v3(0.0, 2.12, 0.0);
+/// Centro da bola quando ela passa pela boca do globo e quando cai no copo.
+const MOUTH: V3 = v3(0.0, DRUM_CENTER.y - 1.0 + BALL_R, 0.0);
+const CUP: V3 = v3(-1.08, 0.0, 1.22);
+const CUP_REST: V3 = v3(CUP.x, 0.2, CUP.z);
+/// Tempo para a bola sorteada chegar à boca do globo.
+const PULL_SECS: f32 = 0.55;
 const HERO_R: f32 = 0.42;
 const SLOT_R: f32 = 0.2;
+const TRAY_Z: f32 = 1.45;
 const HISTORY: usize = 4;
-const REVEAL_SECS: f32 = 1.25;
+/// Duração da virada que mostra o número, e da troca da bola na barra da cartela.
+const REVEAL_SECS: f32 = 0.6;
 
 const BRASS: [f32; 4] = [0.78, 0.52, 0.2, 1.0];
 const WOOD: [f32; 4] = [0.115, 0.036, 0.013, 0.0];
 const GOLD: [f32; 4] = [0.95, 0.62, 0.17, 1.0];
 
+/// Troca da bola na barra da aba Cartela.
 struct Reveal {
     num: u8,
     /// Progresso de 0 a 1.
     t: f32,
-    from: V3,
     rot: Quat,
+}
+
+/// A viagem da bola sorteada, da boca do globo ao copo.
+struct Run {
+    num: u8,
+    secs: f32,
+    /// Orientação ao sair do globo; `None` enquanto ainda está lá dentro.
+    freed: Option<(V3, Quat)>,
+    s: f32,
+    v: f32,
+    /// Progresso da virada que mostra o número, de 0 a 1.
+    shown: f32,
+}
+
+impl Run {
+    fn new(num: u8) -> Self {
+        Self { num, secs: 0.0, freed: None, s: 0.0, v: 0.0, shown: 0.0 }
+    }
 }
 
 struct Scene {
@@ -81,6 +115,8 @@ struct Scene {
     rolling: bool,
     winning: Vec<u8>,
     reveal: Option<Reveal>,
+    run: Option<Run>,
+    track: Track,
     rail_angle: f32,
     rail_tile: u8,
     home_spin: [f32; 5],
@@ -139,6 +175,7 @@ fn build_meshes() -> Vec<mesh::Mesh> {
             true,
             20,
         ),
+        Track::new(MOUTH, CUP_REST).mesh(),
     ]
 }
 
@@ -189,9 +226,9 @@ fn rot_z(a: f32) -> Quat {
 /// Lugar e raio de cada bola já sorteada: 0 é a atual, no copo; as demais descansam na calha.
 fn tray_slot(i: usize) -> (V3, f32) {
     if i == 0 {
-        (v3(-1.0, 0.44, 1.25), HERO_R)
+        (v3(CUP.x, 0.44, CUP.z), HERO_R)
     } else {
-        (v3(-0.22 + (i as f32 - 1.0) * 0.47, 0.235, 1.25), SLOT_R)
+        (v3(-0.3 + (i as f32 - 1.0) * 0.45, 0.235, TRAY_Z), SLOT_R)
     }
 }
 
@@ -222,6 +259,8 @@ impl Scene {
             rolling: false,
             winning: Vec::new(),
             reveal: None,
+            run: None,
+            track: Track::new(MOUTH, CUP_REST),
             rail_angle: 0.0,
             rail_tile: TILE_UNKNOWN as u8 + 1,
             home_spin: [0.0; 5],
@@ -241,6 +280,7 @@ impl Scene {
             self.mode = input.mode;
             self.mode_time = 0.0;
             self.reveal = None;
+            self.run = None;
             self.yaw = 0.0;
             self.pitch = 0.0;
             self.dragging = None;
@@ -258,25 +298,50 @@ impl Scene {
                 d.settle();
                 d
             });
-            drum.spinning = input.rolling && !self.reduced_motion;
-            if let Some(num) = new_ball {
-                let (from, rot) = drum
-                    .take(num)
-                    .map(|b| (b.pos + DRUM_CENTER, b.rot))
-                    .unwrap_or((DRUM_CENTER, Quat::IDENTITY));
-                self.reveal = Some(Reveal { num, t: 0.0, from, rot });
+            drum.spinning = input.rolling && input.on_rail.is_none() && !self.reduced_motion;
+            match (input.on_rail, new_ball) {
+                (Some((num, elapsed)), _) if self.run.as_ref().is_none_or(|r| r.num != num) => {
+                    let mut run = Run::new(num);
+                    // Quem abriu a aba no meio da viagem pega a bola onde ela já está.
+                    if elapsed > PULL_SECS {
+                        run.secs = elapsed;
+                        run.freed = Some((MOUTH, Quat::IDENTITY));
+                        self.track.roll(&mut run.s, &mut run.v, elapsed - PULL_SECS);
+                    }
+                    self.run = Some(run);
+                }
+                // Sala de versão antiga: o número chega sem aviso prévio.
+                (None, Some(num)) if self.run.as_ref().is_none_or(|r| r.num != num) => {
+                    self.run = Some(Run::new(num));
+                }
+                // Sorteio interrompido: a bola volta para o globo.
+                (None, None) if self.run.as_ref().is_some_and(|r| !input.drawn.contains(&r.num)) => {
+                    self.run = None;
+                }
+                _ => {}
             }
-            drum.set_remaining(&input.drawn);
+            if self.reduced_motion {
+                self.run = None;
+            }
+            drum.leaving = self.run.as_ref().filter(|r| r.freed.is_none()).map(|r| r.num);
+            let mut gone = input.drawn.clone();
+            // Enquanto não sai pela boca, a sorteada continua sendo uma das bolas do globo.
+            match &self.run {
+                Some(r) if r.freed.is_some() => gone.push(r.num),
+                Some(r) => gone.retain(|&n| n != r.num),
+                None => {}
+            }
+            drum.set_remaining(&gone);
         } else if let (Mode::Rail, Some(num)) = (self.mode, new_ball) {
             self.reveal = Some(Reveal {
                 num,
                 t: 0.0,
-                from: V3::ZERO,
                 rot: rot_x(self.rail_angle),
             });
         }
         if self.drawn != input.drawn && new_ball.is_none() {
             self.reveal = None;
+            self.run = None;
         }
         if self.reduced_motion {
             self.reveal = None;
@@ -286,10 +351,34 @@ impl Scene {
         self.winning = input.winning;
     }
 
+    fn update_run(&mut self, dt: f32) -> bool {
+        let (Some(run), Some(drum)) = (self.run.as_mut(), self.drum.as_mut()) else {
+            return false;
+        };
+        let announced = self.drawn.last() == Some(&run.num);
+        // Número já anunciado com a bola a caminho (rede ou aparelho lento): ela se apressa.
+        let dt = if announced && run.s < self.track.length() { dt * 2.5 } else { dt };
+        run.secs += dt;
+        if run.freed.is_none() {
+            if run.secs >= PULL_SECS {
+                let ball = drum.take(run.num);
+                run.freed = Some(ball.map_or((MOUTH, Quat::IDENTITY), |b| (b.pos + DRUM_CENTER, b.rot)));
+            }
+        } else if run.s < self.track.length() {
+            self.track.roll(&mut run.s, &mut run.v, dt);
+        } else if announced {
+            run.shown += dt / REVEAL_SECS;
+            if run.shown >= 1.0 {
+                self.run = None;
+            }
+        }
+        true
+    }
+
     /// Avança as animações. Devolve `false` quando não há mais nada se mexendo.
     fn update(&mut self, dt: f32) -> bool {
         self.mode_time += dt;
-        let mut active = false;
+        let mut active = self.update_run(dt);
 
         if self.dragging.is_some() {
             active = true;
@@ -304,8 +393,7 @@ impl Scene {
         }
 
         if let Some(r) = self.reveal.as_mut() {
-            let secs = if self.mode == Mode::Rail { 0.6 } else { REVEAL_SECS };
-            r.t += dt / secs;
+            r.t += dt / REVEAL_SECS;
             if r.t >= 1.0 {
                 self.reveal = None;
             }
@@ -464,7 +552,7 @@ impl Scene {
     }
 
     fn compose_globe(&self, aspect: f32) -> Frame {
-        let (target, tilt, half_w, half_h) = (v3(0.0, 1.0, 0.25), 0.2, 1.9, 1.62);
+        let (target, tilt, half_w, half_h) = (v3(0.0, 1.24, 0.25), 0.2, 1.96, 1.97);
         let (view_proj, eye) = self.camera(aspect, target, tilt, half_w, half_h);
         // As bolas sorteadas são objetos parados na bandeja: ficam viradas para quem olha de
         // frente, e não para a câmera, que pode ser girada com o dedo.
@@ -479,28 +567,28 @@ impl Scene {
             }
         }
 
-        // Bandeja: durante a revelação todo mundo anda uma casa para a direita.
-        let shift = self.reveal.as_ref().map_or(1.0, |r| ease_out(r.t / 0.5));
-        for (i, &num) in self.drawn.iter().rev().take(HISTORY + 2).enumerate() {
-            if i == 0 && self.reveal.is_some() {
+        // Bandeja: assim que a bola nova parte, todo mundo anda uma casa para a direita.
+        let announced = |r: &Run| self.drawn.last() == Some(&r.num);
+        let shift = self.run.as_ref().map_or(1.0, |r| ease_out(r.secs / 0.7));
+        let first = usize::from(self.run.as_ref().is_some_and(|r| !announced(r)));
+        for (k, &num) in self.drawn.iter().rev().take(HISTORY + 2).enumerate() {
+            let i = k + first;
+            if i == 0 && self.run.is_some() {
                 continue;
             }
             let (p1, r1) = tray_slot(i);
             let (p0, r0) = tray_slot(i.saturating_sub(1));
-            let (pos, radius, k) = if self.reveal.is_some() {
-                (p0.lerp(p1, shift), r0 + (r1 - r0) * shift, shift)
-            } else {
-                (p1, r1, 1.0)
-            };
+            let pos = p0.lerp(p1, shift);
+            let radius = r0 + (r1 - r0) * shift;
             // A que passa do fim da calha encolhe até sumir.
-            let radius = if i > HISTORY { radius * (1.0 - k) } else { radius };
+            let radius = if i > HISTORY { radius * (1.0 - shift) } else { radius };
             if radius < 0.01 {
                 continue;
             }
             balls.push(ball_instance(num, pos, Quat::facing(front - pos), radius, 1.0));
         }
-        if let Some(r) = &self.reveal {
-            balls.push(self.revealed_ball(r, front));
+        if let Some((r, freed)) = self.run.as_ref().and_then(|r| Some((r, r.freed?))) {
+            balls.push(self.running_ball(r, freed, front));
         }
 
         // Gaiola: meridianos passando pelo eixo e paralelos em volta dele.
@@ -523,7 +611,7 @@ impl Scene {
         let axle = rot_z(FRAC_PI_2);
         let crank_arm = spin.rotate(v3(0.0, -0.34, 0.0));
         let crank = v3(1.5, DRUM_CENTER.y, 0.0);
-        let rods = vec![
+        let mut rods = vec![
             part(v3(-1.15, DRUM_CENTER.y, 0.0), axle, v3(0.045, 0.34, 0.045), BRASS, 0.2),
             part(v3(1.25, DRUM_CENTER.y, 0.0), axle, v3(0.045, 0.56, 0.045), BRASS, 0.2),
             part(v3(-1.03, DRUM_CENTER.y, 0.0), axle, v3(0.14, 0.05, 0.14), BRASS, 0.2),
@@ -532,7 +620,13 @@ impl Scene {
             part(crank + crank_arm + v3(0.08, 0.0, 0.0), axle, v3(0.065, 0.2, 0.065), WOOD, 0.3),
         ];
 
-        let ramp = rot_y(FRAC_PI_2).mul(rot_z(0.26));
+        for (p, rot) in self.track.ties() {
+            rods.push(part(p, rot, v3(0.02, Track::TIE_LEN, 0.02), BRASS, 0.25));
+        }
+        for top in self.track.supports() {
+            let mid = v3(top.x, top.y * 0.5, top.z);
+            rods.push(part(mid, Quat::IDENTITY, v3(0.03, top.y, 0.03), BRASS, 0.25));
+        }
         Frame {
             view_proj,
             eye,
@@ -551,64 +645,62 @@ impl Scene {
                 Batch {
                     mesh: DISC,
                     instances: vec![
-                        part(v3(0.0, -0.16, 0.5), Quat::IDENTITY, v3(1.68, 0.16, 1.28), WOOD, 0.25),
-                        part(v3(0.0, -0.175, 0.5), Quat::IDENTITY, v3(1.71, 0.05, 1.31), BRASS, 0.3),
+                        part(v3(0.0, -0.16, 0.5), Quat::IDENTITY, v3(1.74, 0.16, 1.42), WOOD, 0.25),
+                        part(v3(0.0, -0.175, 0.5), Quat::IDENTITY, v3(1.77, 0.05, 1.45), BRASS, 0.3),
                     ],
                 },
                 Batch {
                     mesh: FUNNEL,
-                    instances: vec![part(v3(0.0, 0.14, 0.0), Quat::IDENTITY, v3(1.0, 0.34, 1.0), BRASS, 0.2)],
+                    instances: vec![part(v3(0.0, DRUM_CENTER.y - 1.24, 0.0), Quat::IDENTITY, v3(1.0, 0.3, 1.0), BRASS, 0.2)],
                 },
                 Batch {
                     mesh: TROUGH,
-                    instances: vec![
-                        part(v3(0.48, 0.255, 1.25), Quat::IDENTITY, v3(1.92, 0.22, 0.22), BRASS, 0.3),
-                        part(v3(0.0, 0.3, 0.5), ramp, v3(0.86, 0.2, 0.2), BRASS, 0.3),
-                    ],
+                    instances: vec![part(
+                        v3(0.375, 0.255, TRAY_Z),
+                        Quat::IDENTITY,
+                        v3(1.82, 0.22, 0.22),
+                        BRASS,
+                        0.3,
+                    )],
                 },
                 Batch {
-                    mesh: CUP,
-                    instances: vec![part(v3(-1.0, 0.0, 1.25), Quat::IDENTITY, uniform(1.0), BRASS, 0.2)],
+                    mesh: RAIL,
+                    instances: vec![part(V3::ZERO, Quat::IDENTITY, uniform(1.0), BRASS, 0.18)],
+                },
+                Batch {
+                    mesh: CUP_RING,
+                    instances: vec![part(CUP, Quat::IDENTITY, uniform(1.0), BRASS, 0.2)],
                 },
             ],
             glass: Some(part(DRUM_CENTER, Quat::IDENTITY, uniform(1.0), [1.0; 4], 0.0)),
-            ground: Some(part(v3(0.0, -0.18, 0.5), Quat::IDENTITY, v3(2.6, 1.0, 2.2), [0.0; 4], 1.0)),
-            shadow_center: v3(0.25, 0.7, 0.3),
-            shadow_half: 2.9,
+            ground: Some(part(v3(0.0, -0.18, 0.5), Quat::IDENTITY, v3(2.6, 1.0, 2.35), [0.0; 4], 1.0)),
+            shadow_center: v3(0.25, 1.05, 0.3),
+            shadow_half: 3.1,
             shadows: true,
             light: TABLE_LIGHT,
             softbox: TABLE_SOFTBOX,
         }
     }
 
-    /// Da boca do globo, desce a rampa, salta por cima da calha e assenta no copo.
-    fn revealed_ball(&self, r: &Reveal, front: V3) -> Instance {
+    /// Rola pelo trilho de lado, cai no copo e só então cresce e vira o número para a frente.
+    fn running_ball(&self, r: &Run, (from, rot): (V3, Quat), front: V3) -> Instance {
+        // Os primeiros centímetros corrigem de onde ela saiu de fato.
+        let settle = smoothstep(0.0, 0.4, r.s);
+        let pos = self.track.position(r.s) + (from - MOUTH) * (1.0 - settle);
+        let rolling = rot.nlerp(self.track.rolling(r.s), settle);
+        if r.shown <= 0.0 {
+            return ball_instance(r.num, pos, rolling, BALL_R, 1.0);
+        }
         let (rest, hero_r) = tray_slot(0);
-        let path = [
-            r.from,
-            v3(0.0, 0.5, 0.0),
-            v3(0.0, 0.36, 0.45),
-            v3(-0.12, 0.62, 1.05),
-            v3(-0.66, 0.92, 1.3),
-            rest,
-        ];
-        let t = r.t.clamp(0.0, 1.0);
-        let f = t * (path.len() - 1) as f32;
-        let i = (f as usize).min(path.len() - 2);
-        let u = f - i as f32;
-        let at = |k: i32| path[k.clamp(0, path.len() as i32 - 1) as usize];
-        let (a, b, c, d) = (at(i as i32 - 1), at(i as i32), at(i as i32 + 1), at(i as i32 + 2));
-        // Catmull-Rom
-        let pos = (b * 2.0
-            + (c - a) * u
-            + (a * 2.0 - b * 5.0 + c * 4.0 - d) * (u * u)
-            + (b * 3.0 - a - c * 3.0 + d) * (u * u * u))
-            * 0.5;
-        let radius = BALL_R + (hero_r - BALL_R) * smoothstep(0.3, 0.92, t);
-        let k = smoothstep(0.35, 1.0, t);
-        let tumble = rot_z((1.0 - ease_out(t)) * 9.0).mul(rot_x((1.0 - t) * 5.0 * (1.0 - k)));
-        let rot = tumble.mul(r.rot.nlerp(Quat::facing(front - rest), k));
-        ball_instance(r.num, pos, rot, radius, 1.0)
+        let k = ease_out(r.shown);
+        let hop = 0.3 * 4.0 * r.shown * (1.0 - r.shown);
+        ball_instance(
+            r.num,
+            pos.lerp(rest, k) + v3(0.0, hop, 0.0),
+            rolling.nlerp(Quat::facing(front - rest), k),
+            BALL_R + (hero_r - BALL_R) * k,
+            1.0,
+        )
     }
 
     fn compose_winner(&self, aspect: f32) -> Frame {
