@@ -169,6 +169,7 @@ fn attach_scene(app: &App) {
         mode,
         drawn: app.drawn_numbers.clone(),
         rolling: app.is_rolling,
+        stops_in: ((app.globe_stops_at - js_sys::Date::now()) / 1000.0).max(0.0) as f32,
         on_rail: app
             .rail_ball
             .filter(|_| app.is_rolling)

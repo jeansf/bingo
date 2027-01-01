@@ -175,6 +175,8 @@ pub struct App {
     pub is_rolling: bool,
     /// Bola no trilho e o instante (ms) em que saiu do globo. Só vale com `is_rolling`.
     pub rail_ball: Option<(u8, f64)>,
+    /// Instante (ms) em que o globo para de girar com o bico para baixo.
+    pub globe_stops_at: f64,
     pub roll_gen: u64,
     pub unseen_card_hit: bool,
     pub marker: Marker,
@@ -267,6 +269,7 @@ pub fn init_app() -> Rc<RefCell<App>> {
         auto_draw_gen: 0,
         is_rolling: false,
         rail_ball: None,
+        globe_stops_at: 0.0,
         roll_gen: 0,
         unseen_card_hit: false,
         marker: Marker::load(),
@@ -1389,6 +1392,7 @@ impl App {
         let duration_ms = mix_ms + crate::scene::RAIL_MS;
         self.is_rolling = true;
         self.rail_ball = None;
+        self.globe_stops_at = js_sys::Date::now() + mix_ms as f64 + crate::scene::COAST_SECS as f64 * 1000.0;
         self.roll_gen += 1;
         let gen = self.roll_gen;
 
@@ -2010,6 +2014,15 @@ fn handle_client_incoming_message(raw: &str) {
             HostToClient::DrawRolling { duration_ms, number } => {
                 app.is_rolling = true;
                 app.rail_ball = None;
+                // Sem a bola no aviso (sala de versão antiga), o giro dura até o anúncio.
+                let spin_ms = match number {
+                    Some(_) => {
+                        duration_ms.saturating_sub(crate::scene::RAIL_MS) as f64
+                            + crate::scene::COAST_SECS as f64 * 1000.0
+                    }
+                    None => duration_ms as f64,
+                };
+                app.globe_stops_at = js_sys::Date::now() + spin_ms;
                 app.roll_gen += 1;
                 let gen = app.roll_gen;
                 audio::play_tick_sound(app.muted, 0.0);

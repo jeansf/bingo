@@ -1,6 +1,7 @@
 //! Física das bolas dentro do globo: esferas rígidas com atrito e rotação em um tambor girando.
 
 use super::math::{v3, Quat, V3};
+use std::f32::consts::TAU;
 
 /// Raio das bolas, com o globo de raio 1.
 pub const BALL_R: f32 = 0.158;
@@ -10,8 +11,10 @@ const RESTITUTION: f32 = 0.32;
 const FRICTION: f32 = 0.35;
 /// Passos com o globo parado até congelar a simulação (2,5s).
 const REST_STEPS: u32 = 300;
-/// Velocidade do globo durante o sorteio, em rad/s.
-pub const SPIN_SPEED: f32 = 4.2;
+/// Velocidade de cruzeiro do globo, em rad/s; o valor exato fecha voltas inteiras.
+const SPIN_SPEED: f32 = 4.2;
+const SPIN_UP: f32 = 0.35;
+const BRAKE: f32 = 0.6;
 
 #[derive(Debug, Clone)]
 pub struct Ball {
@@ -24,15 +27,39 @@ pub struct Ball {
     pub crowd: f32,
 }
 
+/// Giro planejado do começo ao fim, para o bico parar sempre para baixo na hora marcada.
+struct Turn {
+    from: f32,
+    cruise: f32,
+    secs: f32,
+    t: f32,
+}
+
+impl Turn {
+    /// Ângulo percorrido: arranca, mantém a velocidade e freia, tudo sem trancos.
+    fn swept(&self) -> f32 {
+        // Integral de smoothstep.
+        let ramp = |x: f32| x * x * x * (1.0 - 0.5 * x);
+        let t = self.t.clamp(0.0, self.secs);
+        let up = (t / SPIN_UP).min(1.0);
+        let brake = ((t - (self.secs - BRAKE)) / BRAKE).max(0.0);
+        let time = SPIN_UP * ramp(up) + (t - SPIN_UP).max(0.0) - BRAKE * ramp(brake);
+        self.cruise * time
+    }
+}
+
 pub struct Drum {
     pub balls: Vec<Ball>,
     /// Ângulo do globo em torno do eixo horizontal X.
     pub angle: f32,
     pub omega: f32,
-    pub spinning: bool,
+    turn: Option<Turn>,
     /// Bola a caminho da boca do globo, no fundo.
     pub leaving: Option<u8>,
     acc: f32,
+    /// Tempo real ainda não repassado ao giro, e quanto cabe a cada passo.
+    unspent: f32,
+    turn_dt: f32,
     rest_steps: u32,
     rng: u32,
 }
@@ -43,9 +70,11 @@ impl Drum {
             balls: Vec::new(),
             angle: 0.0,
             omega: 0.0,
-            spinning: false,
+            turn: None,
             leaving: None,
             acc: 0.0,
+            unspent: 0.0,
+            turn_dt: STEP,
             rest_steps: 0,
             rng: seed | 1,
         }
@@ -94,7 +123,7 @@ impl Drum {
     }
 
     pub fn is_calm(&self) -> bool {
-        !self.spinning && self.leaving.is_none() && self.omega.abs() < 0.01 && self.rest_steps > REST_STEPS
+        self.turn.is_none() && self.leaving.is_none() && self.omega.abs() < 0.01 && self.rest_steps > REST_STEPS
     }
 
     /// Assenta as bolas instantaneamente, para a cena já abrir arrumada.
@@ -104,23 +133,59 @@ impl Drum {
         }
     }
 
+    /// Gira o globo de modo que ele pare, com o bico para baixo, daqui a `secs`.
+    pub fn turn_for(&mut self, secs: f32) {
+        // Quem abre a tela no finzinho do giro já encontra o bico no lugar.
+        if secs < SPIN_UP + BRAKE + 0.1 {
+            return;
+        }
+        let time = secs - (SPIN_UP + BRAKE) * 0.5;
+        let turns = (SPIN_SPEED * time / TAU).round().max(1.0);
+        self.turn = Some(Turn {
+            from: self.angle,
+            cruise: (turns * TAU - self.angle) / time,
+            secs,
+            t: 0.0,
+        });
+        self.rest_steps = 0;
+    }
+
+    /// Parado, com o bico para baixo.
+    pub fn is_parked(&self) -> bool {
+        self.turn.is_none()
+    }
+
     pub fn advance(&mut self, dt: f32) {
-        // Aparelho lento perde tempo simulado em vez de entrar em espiral.
+        self.unspent += dt;
+        // Aparelho lento perde tempo simulado em vez de entrar em espiral...
         self.acc = (self.acc + dt).min(STEP * 5.0);
-        while self.acc >= STEP {
-            self.acc -= STEP;
+        let steps = (self.acc / STEP) as u32;
+        if steps == 0 {
+            return;
+        }
+        // ...mas o giro segue o relógio, senão o bico pararia atrasado.
+        self.turn_dt = self.unspent / steps as f32;
+        self.unspent = 0.0;
+        self.acc -= steps as f32 * STEP;
+        for _ in 0..steps {
             self.step();
         }
     }
 
     fn step(&mut self) {
-        let target = if self.spinning { SPIN_SPEED } else { 0.0 };
-        let rate = if self.spinning { 3.5 } else { 2.2 };
-        self.omega += (target - self.omega) * (rate * STEP);
-        if !self.spinning && self.omega.abs() < 0.02 {
-            self.omega = 0.0;
+        self.omega = 0.0;
+        if let Some(turn) = self.turn.as_mut() {
+            turn.t += self.turn_dt;
+            let angle = turn.from + turn.swept();
+            let done = turn.t >= turn.secs;
+            self.omega = (angle - self.angle) / self.turn_dt;
+            self.angle = angle;
+            if done {
+                self.turn = None;
+                self.angle = 0.0;
+                self.omega = 0.0;
+            }
         }
-        self.angle = (self.angle + self.omega * STEP) % std::f32::consts::TAU;
         let cage_w = v3(self.omega, 0.0, 0.0);
 
         // Com o globo parado o atrito cresce aos poucos: sem isso o monte treme para sempre
@@ -225,7 +290,7 @@ impl Drum {
             b.rot = b.rot.spin(b.ang, STEP);
             b.crowd += (contacts[i] as f32 - b.crowd) * 0.08;
         }
-        if self.omega == 0.0 && !self.spinning {
+        if self.turn.is_none() {
             self.rest_steps += 1;
         } else {
             self.rest_steps = 0;
@@ -271,9 +336,9 @@ mod tests {
         let mut d = Drum::new(99);
         d.set_remaining(&[]);
         d.settle();
-        d.spinning = true;
+        d.turn_for(3.0);
         let mut highest = -1.0f32;
-        for _ in 0..360 {
+        for _ in 0..350 {
             d.step();
             assert_contained(&d);
             highest = d.balls.iter().fold(highest, |h, b| h.max(b.pos.y));
@@ -283,13 +348,37 @@ mod tests {
     }
 
     #[test]
+    fn nozzle_always_stops_facing_down_on_time() {
+        for secs in [1.75f32, 2.1, 2.55, 4.0] {
+            let mut d = Drum::new(5);
+            d.set_remaining(&[]);
+            d.turn_for(secs);
+            let (mut last, mut fastest) = (0.0, 0.0f32);
+            let steps = (secs / STEP) as u32;
+            for i in 0..=steps + 1 {
+                assert!(i < steps - 1 || d.omega.abs() < 0.1, "ainda gira no fim");
+                d.step();
+                fastest = fastest.max(d.omega);
+                assert!((d.omega - last).abs() < 0.35, "tranco em {secs}s");
+                last = d.omega;
+            }
+            assert!(d.is_parked() && d.angle == 0.0);
+            assert!((2.8..5.3).contains(&fastest), "{fastest} rad/s em {secs}s");
+        }
+        // Em aparelho a 10 quadros por segundo também chega na hora.
+        let mut d = Drum::new(5);
+        d.turn_for(2.0);
+        (0..21).for_each(|_| d.advance(0.1));
+        assert!(d.is_parked());
+    }
+
+    #[test]
     fn leaving_ball_reaches_the_mouth_through_the_pile() {
         let mut d = Drum::new(21);
         d.set_remaining(&[]);
-        d.spinning = true;
+        d.turn_for(1.8);
         (0..200).for_each(|_| d.step());
         for num in [1, 30, 75] {
-            d.spinning = false;
             d.leaving = Some(num);
             for _ in 0..(super::super::PULL_SECS / STEP) as u32 {
                 d.step();

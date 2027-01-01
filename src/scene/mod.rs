@@ -41,6 +41,8 @@ pub struct SceneInput {
     pub mode: Mode,
     pub drawn: Vec<u8>,
     pub rolling: bool,
+    /// Segundos até o globo parar com o bico para baixo.
+    pub stops_in: f32,
     /// Bola que já saiu do globo mas ainda não foi anunciada, e há quantos segundos.
     pub on_rail: Option<(u8, f32)>,
     pub winning: Vec<u8>,
@@ -53,7 +55,7 @@ const SPHERE: usize = 0;
 const WIRE: usize = 1;
 const ROD: usize = 2;
 const DISC: usize = 3;
-const FUNNEL: usize = 4;
+const NOZZLE: usize = 4;
 const TROUGH: usize = 5;
 const CUP_RING: usize = 6;
 const GROUND: usize = 7;
@@ -61,14 +63,25 @@ const TROPHY: usize = 8;
 const HANDLE: usize = 9;
 const POST: usize = 10;
 const RAIL: usize = 11;
+const OPEN_RING: usize = 12;
+const CATCH_RING: usize = 13;
 
-const DRUM_CENTER: V3 = v3(0.0, 2.12, 0.0);
+const DRUM_CENTER: V3 = v3(0.0, 2.17, 0.0);
 /// Centro da bola quando ela passa pela boca do globo e quando cai no copo.
 const MOUTH: V3 = v3(0.0, DRUM_CENTER.y - 1.0 + BALL_R, 0.0);
 const CUP: V3 = v3(-1.08, 0.0, 1.22);
 const CUP_REST: V3 = v3(CUP.x, 0.2, CUP.z);
 /// Tempo para a bola sorteada chegar à boca do globo.
 const PULL_SECS: f32 = 0.55;
+/// A portinha do bico abre neste tempo, com o globo já parado.
+const GATE_SECS: f32 = 0.22;
+/// Quanto o globo ainda gira depois que a bola sorteada é escolhida.
+pub const COAST_SECS: f32 = PULL_SECS - GATE_SECS;
+/// Distância do centro do globo ao topo do bico, e abertura do arame que passa por ele (rad).
+const NOZZLE_AT: f32 = 0.955;
+const NOZZLE_GAP: f32 = 0.5;
+/// Alvo, inclinação e meia largura/altura do enquadramento, com folga para o bico passar no alto.
+const GLOBE_VIEW: (V3, f32, f32, f32) = (v3(0.0, 1.34, 0.25), 0.2, 1.98, 2.07);
 const HERO_R: f32 = 0.42;
 const SLOT_R: f32 = 0.2;
 const TRAY_Z: f32 = 1.45;
@@ -117,6 +130,8 @@ struct Scene {
     winning: Vec<u8>,
     reveal: Option<Reveal>,
     run: Option<Run>,
+    /// Portinha do bico: 0 fechada, 1 aberta.
+    gate: f32,
     track: Track,
     rail_angle: f32,
     rail_tile: u8,
@@ -148,10 +163,16 @@ fn build_meshes() -> Vec<mesh::Mesh> {
             false,
             64,
         ),
+        // Bico do globo: flange rente à gaiola, gargalo justo para a bola e borda enrolada.
         mesh::lathe(
-            &[(0.34, 1.0), (0.38, 1.0), (0.38, 0.86), (0.25, 0.3), (0.25, 0.0), (0.2, 0.0), (0.2, 0.3), (0.34, 1.0)],
-            false,
-            36,
+            &[
+                (0.172, 0.0), (0.26, 0.0), (0.278, -0.008), (0.28, -0.022), (0.266, -0.034), (0.226, -0.042),
+                (0.206, -0.058), (0.2, -0.085), (0.198, -0.13), (0.204, -0.142), (0.222, -0.147),
+                (0.232, -0.158), (0.231, -0.172), (0.218, -0.183), (0.196, -0.185), (0.178, -0.176),
+                (0.172, -0.16), (0.172, 0.0),
+            ],
+            true,
+            44,
         ),
         mesh::trough(0.14),
         mesh::lathe(
@@ -177,6 +198,8 @@ fn build_meshes() -> Vec<mesh::Mesh> {
             20,
         ),
         Track::new(MOUTH, CUP_REST).mesh(),
+        mesh::torus(0.016, TAU - NOZZLE_GAP, 96, 6),
+        mesh::torus(0.1, TAU, 48, 10),
     ]
 }
 
@@ -261,6 +284,7 @@ impl Scene {
             winning: Vec::new(),
             reveal: None,
             run: None,
+            gate: 0.0,
             track: Track::new(MOUTH, CUP_REST),
             rail_angle: 0.0,
             rail_tile: TILE_UNKNOWN as u8 + 1,
@@ -299,7 +323,9 @@ impl Scene {
                 d.settle();
                 d
             });
-            drum.spinning = input.rolling && input.on_rail.is_none() && !self.reduced_motion;
+            if input.rolling && !(self.rolling && same_mode) && !self.reduced_motion {
+                drum.turn_for(input.stops_in);
+            }
             match (input.on_rail, new_ball) {
                 (Some((num, elapsed)), _) if self.run.as_ref().is_none_or(|r| r.num != num) => {
                     let mut run = Run::new(num);
@@ -356,12 +382,14 @@ impl Scene {
         let (Some(run), Some(drum)) = (self.run.as_mut(), self.drum.as_mut()) else {
             return false;
         };
+        let opening = run.secs > COAST_SECS && run.s < 0.45 && drum.is_parked();
+        self.gate += (f32::from(u8::from(opening)) - self.gate) * (1.0 - (-dt * 18.0).exp());
         let announced = self.drawn.last() == Some(&run.num);
         // Número já anunciado com a bola a caminho (rede ou aparelho lento): ela se apressa.
         let dt = if announced && run.s < self.track.length() { dt * 2.5 } else { dt };
         run.secs += dt;
         if run.freed.is_none() {
-            if run.secs >= PULL_SECS {
+            if run.secs >= PULL_SECS && drum.is_parked() {
                 let ball = drum.take(run.num);
                 run.freed = Some(ball.map_or((MOUTH, Quat::IDENTITY), |b| (b.pos + DRUM_CENTER, b.rot)));
             }
@@ -371,6 +399,7 @@ impl Scene {
             run.shown += dt / REVEAL_SECS;
             if run.shown >= 1.0 {
                 self.run = None;
+                self.gate = 0.0;
             }
         }
         true
@@ -378,8 +407,14 @@ impl Scene {
 
     /// Avança as animações. Devolve `false` quando não há mais nada se mexendo.
     fn update(&mut self, dt: f32) -> bool {
-        self.mode_time += dt;
+        // O sorteio segue o relógio mesmo com poucos quadros; o resto só não pode dar saltos.
         let mut active = self.update_run(dt);
+        if let (Mode::Globe, Some(d)) = (self.mode, self.drum.as_mut()) {
+            d.advance(dt);
+            active |= !d.is_calm();
+        }
+        let dt = dt.min(0.05);
+        self.mode_time += dt;
 
         if self.dragging.is_some() {
             active = true;
@@ -408,12 +443,7 @@ impl Scene {
                 }
                 active = !self.reduced_motion || self.home_spin.iter().any(|s| s.abs() > 0.01);
             }
-            Mode::Globe => {
-                if let Some(d) = self.drum.as_mut() {
-                    d.advance(dt);
-                    active |= !d.is_calm();
-                }
-            }
+            Mode::Globe => {} // já avançou, no tempo real
             Mode::Rail => {
                 if self.rolling && !self.reduced_motion {
                     let half_turns = |a: f32| ((a + FRAC_PI_2) / PI).floor();
@@ -553,7 +583,7 @@ impl Scene {
     }
 
     fn compose_globe(&self, aspect: f32) -> Frame {
-        let (target, tilt, half_w, half_h) = (v3(0.0, 1.24, 0.25), 0.2, 1.96, 1.97);
+        let (target, tilt, half_w, half_h) = GLOBE_VIEW;
         let (view_proj, eye) = self.camera(aspect, target, tilt, half_w, half_h);
         // As bolas sorteadas são objetos parados na bandeja: ficam viradas para quem olha de
         // frente, e não para a câmera, que pode ser girada com o dedo.
@@ -594,11 +624,12 @@ impl Scene {
 
         // Gaiola: meridianos passando pelo eixo e paralelos em volta dele.
         let spin = rot_x(angle);
+        // Nenhum arame cruza o bico: os meridianos passam dos lados e o anel do meio é aberto.
         for k in 0..6 {
-            let rot = spin.mul(rot_x(k as f32 * PI / 6.0)).mul(rot_y(FRAC_PI_2));
+            let rot = spin.mul(rot_x((k as f32 + 0.5) * PI / 6.0)).mul(rot_y(FRAC_PI_2));
             wires.push(part(DRUM_CENTER, rot, uniform(1.025), BRASS, 0.25));
         }
-        for x in [-0.55f32, 0.0, 0.55] {
+        for x in [-0.55f32, 0.55] {
             let r = (1.0 - x * x).sqrt() * 1.025;
             wires.push(part(
                 DRUM_CENTER + v3(x, 0.0, 0.0),
@@ -608,6 +639,17 @@ impl Scene {
                 0.25,
             ));
         }
+        let open_ring = part(
+            DRUM_CENTER,
+            spin.mul(rot_x(PI + NOZZLE_GAP * 0.5)),
+            uniform(1.025),
+            BRASS,
+            0.25,
+        );
+        // O bico e a portinha são parte da gaiola: giram com ela.
+        let on_cage = |p: V3| DRUM_CENTER + spin.rotate(p);
+        let gate_y = -NOZZLE_AT - 0.108;
+        let slide = self.gate * 0.33;
 
         let axle = rot_z(FRAC_PI_2);
         let crank_arm = spin.rotate(v3(0.0, -0.34, 0.0));
@@ -617,6 +659,7 @@ impl Scene {
             part(v3(1.25, DRUM_CENTER.y, 0.0), axle, v3(0.045, 0.56, 0.045), BRASS, 0.2),
             part(v3(-1.03, DRUM_CENTER.y, 0.0), axle, v3(0.14, 0.05, 0.14), BRASS, 0.2),
             part(v3(1.03, DRUM_CENTER.y, 0.0), axle, v3(0.14, 0.05, 0.14), BRASS, 0.2),
+            part(on_cage(v3(0.235 + slide, gate_y, 0.0)), spin.mul(axle), v3(0.016, 0.11, 0.016), BRASS, 0.2),
             part(crank + crank_arm * 0.5, spin, v3(0.035, 0.38, 0.035), BRASS, 0.2),
             part(crank + crank_arm + v3(0.08, 0.0, 0.0), axle, v3(0.065, 0.2, 0.065), WOOD, 0.3),
         ];
@@ -647,12 +690,14 @@ impl Scene {
                     mesh: DISC,
                     instances: vec![
                         part(v3(0.0, -0.16, 0.5), Quat::IDENTITY, v3(1.74, 0.16, 1.42), WOOD, 0.25),
+                        part(on_cage(v3(slide, gate_y, 0.0)), spin, v3(0.19, 0.016, 0.19), BRASS, 0.3),
                         part(v3(0.0, -0.175, 0.5), Quat::IDENTITY, v3(1.77, 0.05, 1.45), BRASS, 0.3),
                     ],
                 },
+                Batch { mesh: OPEN_RING, instances: vec![open_ring] },
                 Batch {
-                    mesh: FUNNEL,
-                    instances: vec![part(v3(0.0, DRUM_CENTER.y - 1.24, 0.0), Quat::IDENTITY, v3(1.0, 0.3, 1.0), BRASS, 0.2)],
+                    mesh: NOZZLE,
+                    instances: vec![part(on_cage(v3(0.0, -NOZZLE_AT, 0.0)), spin, uniform(1.0), BRASS, 0.2)],
                 },
                 Batch {
                     mesh: TROUGH,
@@ -667,6 +712,16 @@ impl Scene {
                 Batch {
                     mesh: RAIL,
                     instances: vec![part(V3::ZERO, Quat::IDENTITY, uniform(1.0), BRASS, 0.18)],
+                },
+                Batch {
+                    mesh: CATCH_RING,
+                    instances: vec![part(
+                        v3(MOUTH.x, track::RING_Y, MOUTH.z),
+                        rot_z(FRAC_PI_2),
+                        uniform(track::RING_R),
+                        BRASS,
+                        0.2,
+                    )],
                 },
                 Batch {
                     mesh: CUP_RING,
@@ -765,7 +820,7 @@ impl Scene {
         let raw_dt = if self.last_ts > 0.0 { (ts - self.last_ts) as f32 / 1000.0 } else { 1.0 / 60.0 };
         self.last_ts = ts;
         self.adapt_quality(raw_dt);
-        let active = self.update(raw_dt.clamp(0.001, 0.05));
+        let active = self.update(raw_dt.clamp(0.001, 0.25));
 
         let (css_w, css_h) = (self.canvas.client_width(), self.canvas.client_height());
         if css_w < 2 || css_h < 2 {
@@ -950,5 +1005,24 @@ fn on_fonts_ready(repaint: impl FnOnce() + 'static) {
     if let Some(then) = then {
         let cb = Closure::once_into_js(move |_: JsValue| repaint());
         let _ = then.call1(&ready, &cb);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nozzle_stays_in_frame_all_the_way_around() {
+        let (target, tilt, half_w, half_h) = GLOBE_VIEW;
+        let m = Scene::camera_at(1.0, target, tilt, half_w, half_h, 0.0, 0.0).0;
+        for k in 0..720 {
+            let spin = rot_x(k as f32 * TAU / 720.0);
+            for z in [-0.235f32, 0.235] {
+                let p = DRUM_CENTER + spin.rotate(v3(0.0, -NOZZLE_AT - 0.17, z));
+                let row = |r: usize| m[r] * p.x + m[4 + r] * p.y + m[8 + r] * p.z + m[12 + r];
+                assert!((row(1) / row(3)).abs() < 0.99, "bico cortado em {k}");
+            }
+        }
     }
 }

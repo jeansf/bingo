@@ -12,33 +12,40 @@ const SPACING: f32 = 0.03;
 const TUBE_R: f32 = 0.029;
 /// Meia distância entre os fios.
 const GAUGE: f32 = 0.105;
+/// Raio da curva que recebe a bola em queda e a deita no trilho.
+const SCOOP: f32 = 0.2;
+/// Aro centrado embaixo do bico, por onde a bola entra: altura e raio.
+pub const RING_Y: f32 = 0.95;
+pub const RING_R: f32 = 0.25;
+/// Altura da bola em que os fios começam e terminam de se abrir até o aro.
+const FLARE: (f32, f32) = (0.85, 0.98);
 
 pub struct Track {
     points: Vec<V3>,
     /// Direção horizontal do movimento em cada ponto.
     headings: Vec<V3>,
-    /// Trecho com fios: antes é queda livre pelo funil, depois é o salto para o copo.
+    /// Trecho com fios: antes é queda livre pelo bico, depois é o salto para o copo.
     railed: (usize, usize),
 }
 
 impl Track {
     /// `mouth` é a boca do globo e `cup` o centro da bola já dentro do copo.
     pub fn new(mouth: V3, cup: V3) -> Self {
-        const TOP: f32 = 0.84;
+        const TOP: f32 = 0.83;
         const LOW: f32 = 0.5;
         const RADIUS: f32 = 0.88;
         const TURN: (f32, f32) = (300.0, 18.0);
         let mut raw = vec![mouth];
-        for i in 1..=12 {
-            raw.push(mouth.lerp(v3(mouth.x, TOP, mouth.z), i as f32 / 12.0));
-        }
-        // Sai do centro para a esquerda, passa por trás, volta pela direita e cruza a frente.
-        for i in 1..=120 {
-            let u = i as f32 / 120.0;
+        // Sai do eixo do bico para a esquerda, passa por trás, volta pela direita e cruza a frente.
+        for i in 0..=480 {
+            let u = i as f32 / 480.0;
             let a = (TURN.0 + (TURN.1 - TURN.0) * u).to_radians();
-            let r = RADIUS * smoothstep(-0.02, 0.3, u);
-            let y = TOP + (LOW - TOP) * (0.35 * u.sqrt() + 0.65 * u);
-            raw.push(v3(a.sin() * r, y, a.cos() * r));
+            let r = RADIUS * smoothstep(0.0, 0.3, u);
+            // Um quarto de círculo: a queda reta vira rolagem sem quina.
+            let away = (SCOOP - r).max(0.0);
+            let scoop = SCOOP - (SCOOP * SCOOP - away * away).sqrt();
+            let y = TOP + (LOW - TOP) * (0.35 * u.sqrt() + 0.65 * u) + scoop;
+            raw.push(v3(mouth.x + a.sin() * r, y, mouth.z + a.cos() * r));
         }
         let bend = *raw.last().unwrap_or(&mouth);
         let flat = v3(cup.x - bend.x, 0.0, cup.z - bend.z);
@@ -48,7 +55,11 @@ impl Track {
         }
         let mut points = resample(&raw);
         for _ in 0..14 {
+            // A queda e a curva de entrada já são suaves, e têm de ficar no eixo do bico.
             for i in 1..points.len() - 1 {
+                if points[i].y > TOP {
+                    continue;
+                }
                 points[i] = (points[i - 1] + points[i] * 2.0 + points[i + 1]) * 0.25;
             }
         }
@@ -65,14 +76,17 @@ impl Track {
 
         let n = points.len();
         let tangent = |i: usize| (points[(i + 1).min(n - 1)] - points[i.max(1) - 1]).normalized();
-        let start = (0..n).find(|&i| tangent(i).y > -0.5).unwrap_or(0);
-        let headings = (0..n)
+        let level = (0..n).find(|&i| tangent(i).y > -0.8).unwrap_or(0);
+        let headings: Vec<V3> = (0..n)
             .map(|i| {
-                let t = tangent(i.max(start));
+                let t = tangent(i.max(level));
                 v3(t.x, 0.0, t.z).normalized()
             })
             .collect();
-        Self { points, headings, railed: (start, lip_at) }
+        let mut track = Self { points, headings, railed: (0, lip_at) };
+        // Os fios nascem no próprio aro.
+        track.railed.0 = (0..n).find(|&i| track.rail_point(i, 0.0).y < RING_Y).unwrap_or(0);
+        track
     }
 
     pub fn length(&self) -> f32 {
@@ -116,10 +130,21 @@ impl Track {
         }
     }
 
+    /// Para onde a bola se apoia: para baixo no trilho, para trás na curva de entrada.
+    fn under(&self, i: usize) -> V3 {
+        let n = self.points.len();
+        let t = (self.points[(i + 1).min(n - 1)] - self.points[i.max(1) - 1]).normalized();
+        let flat = t.dot(self.headings[i]);
+        self.headings[i] * t.y - v3(0.0, flat, 0.0)
+    }
+
     fn rail_point(&self, i: usize, side: f32) -> V3 {
         let depth = ((BALL_R + TUBE_R).powi(2) - GAUGE * GAUGE).sqrt();
         let lateral = v3(0.0, 1.0, 0.0).cross(self.headings[i]);
-        self.points[i] + lateral * (GAUGE * side) - v3(0.0, depth, 0.0)
+        // No alto os fios se abrem até encostar no aro.
+        let (near, far) = (depth.hypot(GAUGE), RING_R);
+        let flare = 1.0 + (far / near - 1.0) * smoothstep(FLARE.0, FLARE.1, self.points[i].y);
+        self.points[i] + (lateral * (GAUGE * side) + self.under(i) * depth) * flare
     }
 
     pub fn mesh(&self) -> Mesh {
@@ -136,7 +161,7 @@ impl Track {
         (self.railed.0 + 3..self.railed.1)
             .step_by(9)
             .map(|i| {
-                let p = self.rail_point(i, 0.0) - v3(0.0, TUBE_R, 0.0);
+                let p = self.rail_point(i, 0.0) + self.under(i) * TUBE_R;
                 let across = Quat::axis_angle(v3(0.0, 0.0, 1.0), std::f32::consts::FRAC_PI_2);
                 (p, Quat::facing(self.headings[i]).mul(across))
             })
@@ -207,6 +232,36 @@ mod tests {
         for p in &t.points[t.railed.0..t.railed.1] {
             let post = (p.x.abs() - 1.24).hypot(p.z);
             assert!(post > BALL_R + 0.06, "bate no poste em {p:?}");
+        }
+    }
+
+    #[test]
+    fn ball_drops_straight_from_the_nozzle_through_the_ring() {
+        let t = track();
+        // Nem um fio de cabelo para o lado enquanto está dentro do gargalo.
+        for p in t.points.iter().take_while(|p| p.y > 1.04) {
+            assert!(p.x.hypot(p.z) < 0.01, "sai do eixo em {p:?}");
+        }
+        // Passa por dentro do aro...
+        for p in &t.points {
+            let h = (RING_Y - p.y).abs();
+            if h < BALL_R {
+                let reach = p.x.hypot(p.z) + (BALL_R * BALL_R - h * h).sqrt();
+                assert!(reach < RING_R - 0.01, "raspa no aro em {p:?}");
+            }
+        }
+        for side in [-1.0, 1.0] {
+            let p = t.rail_point(t.railed.0, side);
+            let off = (p.x.hypot(p.z) - RING_R).hypot(p.y - RING_Y);
+            assert!(off < 0.04, "fio solto do aro: {off}");
+        }
+        // ...e encontra os dois fios logo abaixo, encostados nela do começo ao fim.
+        for i in t.railed.0..t.railed.1 {
+            for side in [-1.0, 1.0] {
+                let gap = (t.rail_point(i, side) - t.points[i]).len() - BALL_R - TUBE_R;
+                let free = t.points[i].y > FLARE.0;
+                assert!(gap > -0.002 && (free || gap < 0.002), "folga {gap} no ponto {i}");
+            }
         }
     }
 
