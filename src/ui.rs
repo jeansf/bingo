@@ -306,6 +306,12 @@ fn build_home_html(app: &App) -> String {
         None => String::new(),
     };
 
+    let invite_grid_cls = if has_invite && app.home_tab == HomeTab::Join {
+        "invite-focused"
+    } else {
+        ""
+    };
+
     format!(
         r#"<div class="page-shell home-shell">
             <header class="hero-header">
@@ -333,7 +339,7 @@ fn build_home_html(app: &App) -> String {
                 <button id="btn-home-tab-create" class="home-tab-btn {tab_create_active}" role="tab">Criar Sala</button>
             </div>
 
-            <main id="home-swipe-area" class="home-grid {slide_cls}">
+            <main id="home-swipe-area" class="home-grid {invite_grid_cls} {slide_cls}">
                 <section class="panel-card player-entry-card {join_highlight} {join_mobile_cls}" aria-labelledby="join-title">
                     <div class="panel-head">
                         <span class="role-tag role-tag-player">Jogador</span>

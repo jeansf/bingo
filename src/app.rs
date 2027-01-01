@@ -1844,35 +1844,77 @@ fn is_document_hidden() -> bool {
         .unwrap_or(false)
 }
 
-fn load_room_from_url() -> Option<String> {
-    let window = web_sys::window()?;
-    if let Ok(hash) = window.location().hash() {
-        let clean: String = hash
-            .trim()
-            .trim_start_matches('#')
-            .trim_start_matches('/')
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric())
-            .collect::<String>()
-            .to_uppercase();
-        if clean.len() >= 4 {
-            return Some(clean);
+fn clean_room_code_token(raw: &str) -> Option<String> {
+    let trimmed = raw
+        .trim()
+        .trim_start_matches('?')
+        .trim_start_matches('#')
+        .trim_start_matches('/');
+    let code: String = trimmed
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_uppercase();
+    if (4..=10).contains(&code.len()) {
+        Some(code)
+    } else {
+        None
+    }
+}
+
+pub fn parse_room_code_from_parts(search: &str, hash: &str) -> Option<String> {
+    let hash_clean = hash.trim().trim_start_matches('#').trim_start_matches('/');
+    if !hash_clean.is_empty() {
+        for part in hash_clean.split('&') {
+            if let Some((k, v)) = part.split_once('=') {
+                if k.eq_ignore_ascii_case("sala") || k.eq_ignore_ascii_case("room") {
+                    if let Some(code) = clean_room_code_token(v) {
+                        return Some(code);
+                    }
+                } else if v.is_empty() {
+                    if let Some(code) = clean_room_code_token(k) {
+                        return Some(code);
+                    }
+                }
+            } else if let Some(code) = clean_room_code_token(part) {
+                return Some(code);
+            }
         }
     }
 
-    let search = window.location().search().ok()?;
-    let params = web_sys::UrlSearchParams::new_with_str(&search).ok()?;
-    params
-        .get("sala")
-        .or_else(|| params.get("room"))
-        .map(|s| {
-            s.trim()
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric())
-                .collect::<String>()
-                .to_uppercase()
-        })
-        .filter(|s| s.len() >= 4)
+    let search_clean = search.trim().trim_start_matches('?');
+    if !search_clean.is_empty() {
+        for part in search_clean.split('&') {
+            if let Some((k, v)) = part.split_once('=') {
+                if k.eq_ignore_ascii_case("sala") || k.eq_ignore_ascii_case("room") {
+                    if let Some(code) = clean_room_code_token(v) {
+                        return Some(code);
+                    }
+                }
+            }
+        }
+        for part in search_clean.split('&') {
+            if let Some((k, v)) = part.split_once('=') {
+                if v.is_empty() {
+                    if let Some(code) = clean_room_code_token(k) {
+                        return Some(code);
+                    }
+                }
+            } else if let Some(code) = clean_room_code_token(part) {
+                return Some(code);
+            }
+        }
+    }
+
+    None
+}
+
+fn load_room_from_url() -> Option<String> {
+    let window = web_sys::window()?;
+    let loc = window.location();
+    let search = loc.search().unwrap_or_default();
+    let hash = loc.hash().unwrap_or_default();
+    parse_room_code_from_parts(&search, &hash)
 }
 
 fn load_saved_name() -> Option<String> {
@@ -1942,7 +1984,7 @@ fn clear_player_session() {
 
 pub fn share_url_for_room(room_code: &str) -> String {
     let Some(window) = web_sys::window() else {
-        return format!("#{}", room_code);
+        return format!("?{}", room_code);
     };
     let loc = window.location();
     let origin = loc.origin().unwrap_or_default();
@@ -1953,12 +1995,34 @@ pub fn share_url_for_room(room_code: &str) -> String {
     if !pathname.ends_with('/') {
         pathname.push('/');
     }
-    format!("{}{}#{}", origin, pathname, room_code)
+    format!("{}{}?{}", origin, pathname, room_code)
 }
 
 pub fn copy_text_to_clipboard(text: &str) {
     if let Some(window) = web_sys::window() {
         let clipboard = window.navigator().clipboard();
         let _ = clipboard.write_text(text);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_room_code_from_parts;
+
+    #[test]
+    fn parses_bare_query_hash_and_legacy_room_urls() {
+        assert_eq!(parse_room_code_from_parts("?7K9M2P", ""), Some("7K9M2P".to_string()));
+        assert_eq!(
+            parse_room_code_from_parts("?7k9m2p&fbclid=abc123", ""),
+            Some("7K9M2P".to_string())
+        );
+        assert_eq!(parse_room_code_from_parts("", "#7K9M2P"), Some("7K9M2P".to_string()));
+        assert_eq!(parse_room_code_from_parts("", "#/7k9m2p"), Some("7K9M2P".to_string()));
+        assert_eq!(
+            parse_room_code_from_parts("?sala=7K9M2P", ""),
+            Some("7K9M2P".to_string())
+        );
+        assert_eq!(parse_room_code_from_parts("?v=123456", ""), None);
+        assert_eq!(parse_room_code_from_parts("", ""), None);
     }
 }

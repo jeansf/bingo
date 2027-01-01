@@ -254,6 +254,15 @@ select,
   align-items: stretch;
 }
 
+.home-grid.invite-focused {
+  grid-template-columns: minmax(0, 480px);
+  justify-content: center;
+}
+
+.home-grid.invite-focused .host-entry-card {
+  display: none;
+}
+
 .panel-card {
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
