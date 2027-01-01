@@ -331,11 +331,6 @@ impl App {
         render_now();
     }
 
-    pub fn set_create_mode(&mut self, mode: BingoMode) {
-        self.create_mode = mode;
-        render_now();
-    }
-
     pub fn swipe_home_tab(&mut self, delta: i32) {
         let next = match (self.home_tab, delta) {
             (HomeTab::Join, d) if d > 0 => HomeTab::Create,

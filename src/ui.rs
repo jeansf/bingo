@@ -282,7 +282,6 @@ fn build_home_html(app: &App) -> String {
     } else {
         ""
     };
-    let mode_picker = build_mode_picker_html("btn-create-mode", app.create_mode);
 
     let tab_join_active = if app.home_tab == HomeTab::Join { "active" } else { "" };
     let tab_create_active = if app.home_tab == HomeTab::Create { "active" } else { "" };
@@ -376,11 +375,6 @@ fn build_home_html(app: &App) -> String {
                             <span>Seu nome</span>
                             <input id="input-create-name" type="text" maxlength="24" placeholder="Ex: Ana Paula" value="{name_esc}" autocomplete="name" />
                         </label>
-
-                        <div class="field-group">
-                            <span>Modo de jogo</span>
-                            {mode_picker}
-                        </div>
 
                         <label class="checkbox-row" for="chk-host-card">
                             <input id="chk-host-card" type="checkbox" {checked_attr} />
@@ -1282,14 +1276,6 @@ fn bind_home_events(doc: &Document) {
                 with_app(|app| app.join_code_input = upper);
             }
         }
-    });
-
-    add_listener(doc, "btn-create-mode-line", "click", |_| {
-        with_app(|app| app.set_create_mode(BingoMode::LineOrDiagonal));
-    });
-
-    add_listener(doc, "btn-create-mode-full", "click", |_| {
-        with_app(|app| app.set_create_mode(BingoMode::FullCard));
     });
 
     add_listener(doc, "chk-host-card", "change", |e| {
