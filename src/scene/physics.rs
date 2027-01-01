@@ -12,8 +12,8 @@ const FRICTION: f32 = 0.35;
 /// Passos com o globo parado até congelar a simulação (2,5s).
 const REST_STEPS: u32 = 300;
 /// Velocidade de cruzeiro do globo, em rad/s; o valor exato fecha voltas inteiras.
-/// Negativa: a frente sobe e o topo foge de quem olha.
-const SPIN_SPEED: f32 = -4.2;
+/// Positiva: o bico sai por trás, sobe e desce pela frente, de cima para baixo.
+const SPIN_SPEED: f32 = 4.2;
 /// Limite do giro na mão e do embalo que um sorteio herda dela.
 const HAND_MAX: f32 = 11.0;
 const THROW_MAX: f32 = 7.0;
@@ -408,7 +408,7 @@ mod tests {
             for i in 0..=steps + 1 {
                 assert!(i < steps - 1 || d.omega.abs() < 0.1, "ainda gira no fim");
                 d.step();
-                assert!(d.omega <= 1e-3, "girou ao contrário");
+                assert!(d.omega >= -1e-3, "girou ao contrário");
                 fastest = fastest.max(d.omega.abs());
                 assert!((d.omega - last).abs() < 0.35, "tranco em {secs}s");
                 last = d.omega;
