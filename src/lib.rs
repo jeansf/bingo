@@ -20,4 +20,5 @@ pub fn start() {
     }));
     app::init_app();
     ui::render();
+    ui::install_pull_guard();
 }

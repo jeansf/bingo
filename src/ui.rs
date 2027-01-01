@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::{
@@ -64,6 +65,56 @@ where
     }) as Box<dyn FnMut(Event)>);
     let _ = el.add_event_listener_with_callback(event_name, closure.as_ref().unchecked_ref());
     UI_CLOSURES.with(|c| c.borrow_mut().push(closure));
+}
+
+/// Dentro de uma sala, puxar a página para baixo no topo não recarrega: sairia da partida.
+/// O CSS (`overscroll-behavior`) já pede isso, mas nem todo navegador embutido em aplicativo
+/// obedece, então o gesto também é barrado aqui. O resto da rolagem segue normal.
+pub fn install_pull_guard() {
+    let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+        return;
+    };
+    let start: Rc<Cell<Option<(f64, f64)>>> = Rc::default();
+    let finger = |e: &Event| {
+        let touches = e.dyn_ref::<web_sys::TouchEvent>()?.touches();
+        let touch = touches.get(0).filter(|_| touches.length() == 1)?;
+        Some((touch.client_x() as f64, touch.client_y() as f64))
+    };
+    let active = web_sys::AddEventListenerOptions::new();
+    active.set_passive(false);
+
+    let from = start.clone();
+    let on_start = Closure::wrap(Box::new(move |e: Event| from.set(finger(&e))) as Box<dyn FnMut(Event)>);
+    let _ = doc.add_event_listener_with_callback("touchstart", on_start.as_ref().unchecked_ref());
+    on_start.forget();
+
+    let on_move = Closure::wrap(Box::new(move |e: Event| {
+        let (Some((x0, y0)), Some((x, y))) = (start.get(), finger(&e)) else {
+            return;
+        };
+        let pulling_down = y > y0 && y - y0 > (x - x0).abs();
+        if !pulling_down || !e.cancelable() || !with_app_ref(|a| a.view == AppView::Room).unwrap_or(false) {
+            return;
+        }
+        // Se a página ou uma lista sob o dedo ainda tem o que rolar para cima, deixa rolar.
+        let page_top = web_sys::window().and_then(|w| w.scroll_y().ok()).unwrap_or(0.0) <= 0.0;
+        let mut el = e.target().and_then(|t| t.dyn_into::<Element>().ok());
+        while let Some(node) = el {
+            if node.scroll_top() > 0 {
+                return;
+            }
+            el = node.parent_element();
+        }
+        if page_top {
+            e.prevent_default();
+        }
+    }) as Box<dyn FnMut(Event)>);
+    let _ = doc.add_event_listener_with_callback_and_add_event_listener_options(
+        "touchmove",
+        on_move.as_ref().unchecked_ref(),
+        &active,
+    );
+    on_move.forget();
 }
 
 fn escape_html(input: &str) -> String {

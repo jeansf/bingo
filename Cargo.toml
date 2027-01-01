@@ -17,6 +17,7 @@ qrcodegen = "1.8"
 [dependencies.web-sys]
 version = "0.3"
 features = [
+  "AddEventListenerOptions",
   "AudioContext",
   "AudioDestinationNode",
   "AudioParam",
