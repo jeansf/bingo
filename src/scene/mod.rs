@@ -3,6 +3,7 @@
 //! Sem WebGL2, `available()` é falso e a interface usa o globo em CSS.
 
 mod gl;
+pub mod marks;
 mod math;
 mod mesh;
 mod physics;
@@ -15,7 +16,9 @@ use web_sys::{HtmlCanvasElement, PointerEvent};
 
 use crate::bingo::letter_for;
 use crate::platform;
-use gl::{Batch, Frame, Instance, Renderer, NO_TILE, TILE_LETTERS, TILE_UNKNOWN};
+use gl::{
+    Batch, Frame, Instance, Renderer, NO_TILE, TABLE_LIGHT, TABLE_SOFTBOX, TILE_LETTERS, TILE_UNKNOWN,
+};
 use math::{ease_out, look_at, mat_mul, perspective, smoothstep, trs, v3, Quat, V3};
 use physics::{Drum, BALL_R};
 
@@ -341,11 +344,23 @@ impl Scene {
 
     /// Câmera que enquadra `half_w` x `half_h` em torno de `target`, qualquer que seja o formato.
     fn camera(&self, aspect: f32, target: V3, tilt: f32, half_w: f32, half_h: f32) -> (math::Mat4, V3) {
+        Self::camera_at(aspect, target, tilt, half_w, half_h, self.yaw, self.pitch)
+    }
+
+    fn camera_at(
+        aspect: f32,
+        target: V3,
+        tilt: f32,
+        half_w: f32,
+        half_h: f32,
+        yaw: f32,
+        pitch: f32,
+    ) -> (math::Mat4, V3) {
         // Em telas largas, estreita a lente para as esferas das pontas não virarem ovos.
         let fov = 0.46f32.min(2.0 * (0.22 / aspect).atan());
         let dist = half_h.max(half_w / aspect) / (fov * 0.5).tan();
-        let dir = rot_y(-self.yaw)
-            .mul(rot_x(-(tilt + self.pitch)))
+        let dir = rot_y(-yaw)
+            .mul(rot_x(-(tilt + pitch)))
             .rotate(v3(0.0, 0.0, 1.0));
         let eye = target + dir * dist;
         let vp = mat_mul(
@@ -406,6 +421,8 @@ impl Scene {
             shadow_center: v3(0.0, 0.5, 0.0),
             shadow_half: 3.2,
             shadows: true,
+            light: TABLE_LIGHT,
+            softbox: TABLE_SOFTBOX,
         }
     }
 
@@ -441,11 +458,17 @@ impl Scene {
             shadow_center: V3::ZERO,
             shadow_half: 1.5,
             shadows: false,
+            light: TABLE_LIGHT,
+            softbox: TABLE_SOFTBOX,
         }
     }
 
     fn compose_globe(&self, aspect: f32) -> Frame {
-        let (view_proj, eye) = self.camera(aspect, v3(0.0, 1.0, 0.25), 0.2, 1.9, 1.62);
+        let (target, tilt, half_w, half_h) = (v3(0.0, 1.0, 0.25), 0.2, 1.9, 1.62);
+        let (view_proj, eye) = self.camera(aspect, target, tilt, half_w, half_h);
+        // As bolas sorteadas são objetos parados na bandeja: ficam viradas para quem olha de
+        // frente, e não para a câmera, que pode ser girada com o dedo.
+        let front = Self::camera_at(aspect, target, tilt, half_w, half_h, 0.0, 0.0).1;
         let mut balls = Vec::with_capacity(80);
         let (angle, mut wires) = (self.drum.as_ref().map_or(0.0, |d| d.angle), Vec::new());
 
@@ -474,12 +497,10 @@ impl Scene {
             if radius < 0.01 {
                 continue;
             }
-            let roll = rot_z((1.0 - k) * (p1.x - p0.x) / SLOT_R);
-            let rot = roll.mul(Quat::facing(eye - pos));
-            balls.push(ball_instance(num, pos, rot, radius, 1.0));
+            balls.push(ball_instance(num, pos, Quat::facing(front - pos), radius, 1.0));
         }
         if let Some(r) = &self.reveal {
-            balls.push(self.revealed_ball(r, eye));
+            balls.push(self.revealed_ball(r, front));
         }
 
         // Gaiola: meridianos passando pelo eixo e paralelos em volta dele.
@@ -555,11 +576,13 @@ impl Scene {
             shadow_center: v3(0.25, 0.7, 0.3),
             shadow_half: 2.9,
             shadows: true,
+            light: TABLE_LIGHT,
+            softbox: TABLE_SOFTBOX,
         }
     }
 
     /// Da boca do globo, desce a rampa, salta por cima da calha e assenta no copo.
-    fn revealed_ball(&self, r: &Reveal, eye: V3) -> Instance {
+    fn revealed_ball(&self, r: &Reveal, front: V3) -> Instance {
         let (rest, hero_r) = tray_slot(0);
         let path = [
             r.from,
@@ -584,7 +607,7 @@ impl Scene {
         let radius = BALL_R + (hero_r - BALL_R) * smoothstep(0.3, 0.92, t);
         let k = smoothstep(0.35, 1.0, t);
         let tumble = rot_z((1.0 - ease_out(t)) * 9.0).mul(rot_x((1.0 - t) * 5.0 * (1.0 - k)));
-        let rot = tumble.mul(r.rot.nlerp(Quat::facing(eye - pos), k));
+        let rot = tumble.mul(r.rot.nlerp(Quat::facing(front - rest), k));
         ball_instance(r.num, pos, rot, radius, 1.0)
     }
 
@@ -605,7 +628,8 @@ impl Scene {
                     0.85 + 0.16 * (a * 2.0 + t).sin(),
                     a.cos() * orbit,
                 );
-                ball_instance(num, pos, Quat::facing(eye - pos), 0.27 * rise, 1.0)
+                // Número para fora da órbita: aparece quando a bola passa pela frente.
+                ball_instance(num, pos, rot_y(a), 0.27 * rise, 1.0)
             })
             .collect();
         let handle = |side: f32| {
@@ -635,6 +659,8 @@ impl Scene {
             shadow_center: v3(0.0, 0.9, 0.0),
             shadow_half: 2.3,
             shadows: true,
+            light: TABLE_LIGHT,
+            softbox: TABLE_SOFTBOX,
         }
     }
 
@@ -813,19 +839,23 @@ fn install_listeners(canvas: &HtmlCanvasElement) {
         crate::app::render_now();
     }));
 
-    // Os números são pintados com a fonte do sistema até a fonte da página chegar.
-    if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
-        if let Ok(ready) = doc.fonts().ready() {
-            let repaint = Closure::once_into_js(move |_: JsValue| {
-                with_scene(|s| s.renderer.as_ref().map(|r| r.paint_atlas()));
-                request_frame();
-            });
-            let then = js_sys::Reflect::get(&ready, &JsValue::from_str("then"))
-                .ok()
-                .and_then(|f| f.dyn_into::<js_sys::Function>().ok());
-            if let Some(then) = then {
-                let _ = then.call1(&ready, &repaint);
-            }
-        }
+    on_fonts_ready(|| {
+        with_scene(|s| s.renderer.as_ref().map(|r| r.paint_atlas()));
+        request_frame();
+    });
+}
+
+/// Os números são pintados com a fonte do sistema até a fonte da página chegar.
+fn on_fonts_ready(repaint: impl FnOnce() + 'static) {
+    let ready = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.fonts().ready().ok());
+    let Some(ready) = ready else { return };
+    let then = js_sys::Reflect::get(&ready, &JsValue::from_str("then"))
+        .ok()
+        .and_then(|f| f.dyn_into::<js_sys::Function>().ok());
+    if let Some(then) = then {
+        let cb = Closure::once_into_js(move |_: JsValue| repaint());
+        let _ = then.call1(&ready, &cb);
     }
 }

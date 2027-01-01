@@ -18,8 +18,9 @@ pub const TILE_LETTERS: u32 = 75;
 pub const TILE_UNKNOWN: u32 = 80;
 pub const NO_TILE: f32 = -1.0;
 
-/// Direção de onde vem a luz principal.
-const LIGHT_DIR: V3 = v3(-0.4, 0.95, 0.55);
+/// Iluminação das cenas de mesa: direção da luz principal e do reflexo grande nas peças.
+pub const TABLE_LIGHT: V3 = v3(-0.4, 0.95, 0.55);
+pub const TABLE_SOFTBOX: V3 = v3(-0.5, 0.72, 0.55);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -27,7 +28,8 @@ pub struct Instance {
     pub model: Mat4,
     /// rgb linear + quanto é metal (0..1).
     pub color: [f32; 4],
-    /// índice no atlas (ou NO_TILE), oclusão ambiente, rugosidade, livre.
+    /// índice no atlas (ou NO_TILE), oclusão ambiente, rugosidade, material especial
+    /// (0 comum; 1 ficha, 2 moeda, 3 feijão, 4 bola da cartela, 5 papel; ver `marks.rs`).
     pub extra: [f32; 4],
 }
 
@@ -49,6 +51,8 @@ pub struct Frame {
     pub shadow_center: V3,
     pub shadow_half: f32,
     pub shadows: bool,
+    pub light: V3,
+    pub softbox: V3,
 }
 
 struct GpuMesh {
@@ -64,6 +68,7 @@ pub struct Renderer {
     u_light_vp: Option<WebGlUniformLocation>,
     u_eye: Option<WebGlUniformLocation>,
     u_light: Option<WebGlUniformLocation>,
+    u_softbox: Option<WebGlUniformLocation>,
     u_pass: Option<WebGlUniformLocation>,
     u_shadow_on: Option<WebGlUniformLocation>,
     u_depth_vp: Option<WebGlUniformLocation>,
@@ -88,12 +93,14 @@ out vec3 vObject;
 out vec4 vColor;
 out vec4 vExtra;
 out vec3 vShadow;
+flat out vec2 vCenter;
 void main() {
   vec4 world = aModel * vec4(aPos, 1.0);
   vec3 s2 = vec3(dot(aModel[0].xyz, aModel[0].xyz), dot(aModel[1].xyz, aModel[1].xyz), dot(aModel[2].xyz, aModel[2].xyz));
   vNormal = mat3(aModel) * (aNormal / max(s2, vec3(1e-8)));
   vWorld = world.xyz;
   vObject = aPos;
+  vCenter = aModel[3].xz;
   vColor = aColor;
   vExtra = aExtra;
   vec4 l = uLightVP * world;
@@ -110,8 +117,10 @@ in vec3 vObject;
 in vec4 vColor;
 in vec4 vExtra;
 in vec3 vShadow;
+flat in vec2 vCenter;
 uniform vec3 uEye;
 uniform vec3 uLight;
+uniform vec3 uSoftbox;
 uniform int uPass;
 uniform float uShadowOn;
 uniform sampler2D uAtlas;
@@ -121,14 +130,32 @@ out vec4 outColor;
 // Estúdio procedural: gradiente quente, um softbox grande e uma faixa de luz lateral.
 vec3 studio(vec3 d, float rough) {
   vec3 c = mix(vec3(0.17, 0.12, 0.08), vec3(0.82, 0.82, 0.84), smoothstep(-0.4 - rough, 0.65 + rough, d.y));
-  float box = smoothstep(0.84 - rough * 0.5, 0.92 + rough * 0.1, dot(d, normalize(vec3(-0.5, 0.72, 0.55))));
+  float box = smoothstep(0.84 - rough * 0.5, 0.92 + rough * 0.1, dot(d, uSoftbox));
   float strip = smoothstep(0.16 + rough * 0.4, 0.04, abs(d.x - 0.78)) * smoothstep(-0.3, 0.3, d.y);
   return c + vec3(1.0, 0.97, 0.9) * (box * 2.6 * (1.0 - rough * 0.8) + strip * 0.7);
 }
 
-float shadowAt(vec3 p) {
+// Número grande (sem a letra) ou, na casa livre, uma estrela. `p` vai de -1 a 1 no disco.
+float faceInk(vec2 p, float tile) {
+  if (tile < -0.5) {
+    const float k = 6.2831853 / 5.0;
+    float a = mod(atan(p.x, -p.y) + k * 0.5, k) - k * 0.5;
+    vec2 q = length(p) * vec2(cos(a), abs(sin(a)));
+    vec2 tip = vec2(0.72, 0.0), dent = 0.33 * vec2(cos(k * 0.5), sin(k * 0.5));
+    vec2 e = dent - tip;
+    float d = (e.x * (q.y - tip.y) - e.y * (q.x - tip.x)) / length(e);
+    float aa = max(fwidth(length(p)), 0.001);
+    return smoothstep(-aa, aa, d);
+  }
+  vec2 uv = vec2(0.5, 0.535) + clamp(p, -1.1, 1.1) * 0.40;
+  vec2 cell = vec2(mod(tile, 9.0), floor(tile / 9.0));
+  return texture(uAtlas, (cell + uv) / 9.0).r * step(0.31, uv.y);
+}
+
+// `radius` em texels: sombra mais macia quanto maior.
+float shadowAt(vec3 p, float radius) {
   if (uShadowOn < 0.5 || any(lessThan(p, vec3(0.0))) || any(greaterThan(p, vec3(1.0)))) return 1.0;
-  const float t = 1.1 / 1024.0;
+  float t = radius / 1024.0;
   float s = 0.0;
   for (int x = -1; x <= 1; x++)
     for (int y = -1; y <= 1; y++)
@@ -138,8 +165,13 @@ float shadowAt(vec3 p) {
 
 void main() {
   if (uPass == 2) {
-    float fade = 1.0 - smoothstep(0.35, 1.0, length(vObject.xz));
-    outColor = vec4(vec3(0.0), (1.0 - shadowAt(vShadow)) * 0.34 * fade);
+    bool paper = vExtra.w > 4.5;
+    float fade = paper ? 1.35 : 1.0 - smoothstep(0.35, 1.0, length(vObject.xz));
+    float dark = 1.0 - shadowAt(vShadow, 1.1);
+    // No papel: três raios somados imitam a penumbra de uma lâmpada grande.
+    if (paper) dark = (dark + 2.0 * (1.0 - shadowAt(vShadow, 4.0)) + 2.0 * (1.0 - shadowAt(vShadow, 8.0))) / 5.0;
+    float a = dark * 0.34 * fade;
+    outColor = vec4((paper ? vec3(0.13, 0.06, 0.02) : vec3(0.0)) * a, a);
     return;
   }
 
@@ -154,7 +186,7 @@ void main() {
     float edge = pow(1.0 - ndv, 2.6);
     vec3 refl = studio(R, 0.0);
     // Brilho que se desfaz nas bordas: sobre a mesa escura um disco nítido parecia um objeto.
-    float shine = pow(smoothstep(0.80, 1.0, dot(R, normalize(vec3(-0.5, 0.72, 0.55)))), 1.6) * 0.42;
+    float shine = pow(smoothstep(0.80, 1.0, dot(R, uSoftbox)), 1.6) * 0.42;
     float a = clamp(0.03 + edge * 0.34 + shine, 0.0, 0.9);
     vec3 tint = mix(vec3(0.93, 0.97, 1.0), refl, 0.5);
     outColor = vec4(pow(min(tint, vec3(1.0)), vec3(1.0 / 2.2)) * a, a);
@@ -166,7 +198,60 @@ void main() {
   float ao = vExtra.y;
   float rough = vExtra.z;
 
-  if (vExtra.x >= 0.0) {
+  int kind = int(vExtra.w + 0.5);
+  float gloss = 1.0; // tinta impressa não reflete, senão o número desbota
+  float tile = floor(vExtra.x + 0.5);
+  const vec3 CREAM = vec3(0.93, 0.84, 0.66);
+  const vec3 INK = vec3(0.022, 0.014, 0.01);
+  if (kind == 1 || kind == 2) {
+    float r = length(vObject.xz);
+    float aa = max(fwidth(r), 0.001);
+    float inlay = 1.0 - smoothstep(0.74 - aa, 0.74 + aa, r);
+    float ink = vObject.y > 0.5 ? faceInk(vObject.xz / 0.74, tile) * inlay : 0.0;
+    float spokes = cos(atan(vObject.z, vObject.x) * 6.0);
+    if (kind == 1) {
+      float sa = max(fwidth(spokes), 0.001);
+      vec3 body = base;
+      base = mix(base, CREAM, smoothstep(0.5 - sa, 0.5 + sa, spokes) * (1.0 - inlay));
+      float ring = smoothstep(0.66 - aa, 0.66 + aa, r);
+      vec3 face = mix(CREAM * 1.04, body, ring);
+      base = mix(base, mix(face, tile < -0.5 ? body : INK, ink), inlay);
+      gloss = 1.0 - 0.85 * ink;
+    } else {
+      // Número em baixo-relevo: fundo fosco e escurecido, com fio de perolado na borda.
+      float beads = smoothstep(0.66, 0.68, r) * (1.0 - smoothstep(0.71, 0.73, r)) * (0.5 + 0.5 * cos(atan(vObject.z, vObject.x) * 44.0));
+      // Metal torneado: dois feixes de luz opostos varrem a face, sempre do lado da lâmpada.
+      float a = atan(vWorld.z - vCenter.y, vWorld.x - vCenter.x) + 2.2;
+      float flat_ = smoothstep(0.9, 1.0, abs(normalize(vNormal).y));
+      base *= mix(1.0, 0.62 + 1.0 * pow(abs(cos(a)), 5.0), flat_);
+      if (vObject.y > 0.5 && r < 0.74) {
+        vec2 q = vObject.xz / 0.74;
+        float rim = faceInk(q - 0.03, tile) - faceInk(q + 0.03, tile);
+        base *= 1.0 + 1.3 * max(rim, 0.0);
+      }
+      base = mix(base, base * 0.45, beads * inlay);
+      base = mix(base, vec3(0.13, 0.05, 0.012), ink);
+      metal = mix(metal, 0.0, ink);
+      gloss = 1.0 - 0.8 * ink;
+    }
+  } else if (kind == 3) {
+    // Rajado do feijão carioca.
+    vec3 o = vObject;
+    float flow = sin(o.z * 15.0 + sin(o.x * 5.0 + o.y * 3.0) * 2.0 + o.y * 5.0);
+    float broken = 0.5 + 0.5 * sin(o.x * 11.0 + sin(o.z * 7.0) * 2.0);
+    float streak = smoothstep(0.25, 0.9, flow) * smoothstep(0.1, 0.7, broken);
+    base = mix(base, vec3(0.11, 0.028, 0.012), streak * 0.75);
+  } else if (kind == 4) {
+    vec3 o = normalize(vObject);
+    float r = length(o.xy) / 0.74;
+    float aa = max(fwidth(r), 0.001);
+    float disc = o.z > 0.0 ? 1.0 - smoothstep(1.0 - aa, 1.0 + aa, r) : 0.0;
+    float ring = smoothstep(0.91 - aa, 0.91 + aa, r);
+    float ink = faceInk(vec2(o.x, -o.y) / 0.74, tile);
+    vec3 face = mix(vec3(0.94, 0.92, 0.86), tile < -0.5 ? base * 0.8 : INK, ink);
+    base = mix(base, mix(face, base * 0.55, ring), disc);
+    gloss = 1.0 - 0.6 * ink * disc;
+  } else if (vExtra.x >= 0.0) {
     // Dois discos brancos opostos, com o número projetado no polo Z da bola.
     vec3 o = normalize(vObject);
     float r = length(o.xy) / 0.66;
@@ -176,7 +261,6 @@ void main() {
     vec2 p = o.xy / 0.66;
     if (o.z < 0.0) p.x = -p.x;
     vec2 uv = clamp(vec2(p.x, -p.y) * 0.5 + 0.5, 0.01, 0.99);
-    float tile = floor(vExtra.x + 0.5);
     vec2 cell = vec2(mod(tile, 9.0), floor(tile / 9.0));
     float ink = texture(uAtlas, (cell + uv) / 9.0).r;
     vec3 face = mix(vec3(0.94, 0.92, 0.86), vec3(0.018, 0.016, 0.02), ink);
@@ -185,12 +269,12 @@ void main() {
   }
 
   float ndl = max(dot(N, uLight), 0.0);
-  float lit = ndl * shadowAt(vShadow);
+  float lit = ndl * shadowAt(vShadow, 1.1);
   vec3 ambient = mix(vec3(0.34, 0.28, 0.22), vec3(0.58, 0.60, 0.64), N.y * 0.5 + 0.5) * ao;
   vec3 diffuse = base * (1.0 - metal) * (ambient + vec3(1.0, 0.95, 0.86) * 0.72 * lit);
   vec3 f0 = mix(vec3(0.04), base, metal);
   vec3 f = f0 + (max(vec3(1.0 - rough), f0) - f0) * fres;
-  vec3 spec = studio(R, rough) * f * mix(1.0, ao, 0.7) * mix(0.72 + 0.28 * lit, 1.0, 1.0 - metal);
+  vec3 spec = gloss * studio(R, rough) * f * mix(1.0, ao, 0.7) * mix(0.72 + 0.28 * lit, 1.0, 1.0 - metal);
   vec3 color = diffuse + spec;
   outColor = vec4(pow(clamp(color, 0.0, 1.0), vec3(1.0 / 2.2)), 1.0);
 }"#;
@@ -278,6 +362,7 @@ impl Renderer {
             u_light_vp: loc(&main, "uLightVP"),
             u_eye: loc(&main, "uEye"),
             u_light: loc(&main, "uLight"),
+            u_softbox: loc(&main, "uSoftbox"),
             u_pass: loc(&main, "uPass"),
             u_shadow_on: loc(&main, "uShadowOn"),
             u_depth_vp: loc(&depth, "uVP"),
@@ -395,7 +480,7 @@ impl Renderer {
 
     pub fn render(&self, frame: &Frame, width: i32, height: i32, glass_mesh: usize, ground_mesh: usize) {
         let gl = &self.gl;
-        let light = LIGHT_DIR.normalized();
+        let (light, softbox) = (frame.light.normalized(), frame.softbox.normalized());
         let light_vp = mat_mul(
             &ortho(frame.shadow_half, 0.1, 12.0),
             &look_at(frame.shadow_center + light * 6.0, frame.shadow_center),
@@ -432,6 +517,7 @@ impl Renderer {
         gl.uniform_matrix4fv_with_f32_array(self.u_light_vp.as_ref(), false, &light_vp);
         gl.uniform3f(self.u_eye.as_ref(), frame.eye.x, frame.eye.y, frame.eye.z);
         gl.uniform3f(self.u_light.as_ref(), light.x, light.y, light.z);
+        gl.uniform3f(self.u_softbox.as_ref(), softbox.x, softbox.y, softbox.z);
         gl.uniform1f(self.u_shadow_on.as_ref(), frame.shadows as u8 as f32);
 
         gl.uniform1i(self.u_pass.as_ref(), 0);

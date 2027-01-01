@@ -9,7 +9,7 @@ Jogo de Bingo multiplayer P2P em tempo real rodando diretamente no navegador com
 - **Notificações instantâneas**: ao sortear um número, todos os jogadores recebem banner animado, aviso sonoro sintetizado em Web Audio API (com destaque se o número está na cartela) e opção de notificação do navegador.
 - **Cena 3D em WebGL2, sem bibliotecas**: globo de sorteio com física das 75 bolas, bola sorteada que desce a rampa até a bandeja, bola 3D na aba Cartela, troféu na vitória e marcadores que caem na cartela. Arraste para girar a câmera.
 - **Mesa completa no computador**: a partir de 1024 px, globo, cartela, painel e jogadores ficam lado a lado. No celular são abas ao alcance do polegar, e a cartela encolhe para o botão BINGO! nunca depender de rolagem.
-- **Marcador à escolha**: ficha, carimbo ou feijão, guardado no aparelho (`src/marker.rs`).
+- **Marcadores 3D sobre a cartela**: ficha, bola, moeda, feijão ou carimbo, que caem, quicam e fazem sombra no papel (`src/scene/marks.rs`). A escolha fica guardada no aparelho (`src/marker.rs`); sem WebGL2, entram versões em CSS.
 - **"Pela boa"**: quando falta um número, a casa fica destacada e a lista de jogadores mostra quem está mais perto.
 - **Marcação manual validada**: o jogador clica para marcar sua cartela; o motor em WebAssembly impede marcar números que ainda não foram sorteados e valida o Bingo (Linha/Coluna/Diagonal ou Cartela Cheia).
 - **Convite fácil**: QR code gerado localmente, link direto e compartilhamento nativo do celular.

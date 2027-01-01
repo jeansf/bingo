@@ -44,6 +44,30 @@ pub fn sphere(segments: u16, rings: u16) -> Mesh {
     m
 }
 
+/// Grão de feijão deitado: comprido em X, achatado em Y e curvado, com a reentrância em +Z.
+pub fn bean(segments: u16, rings: u16) -> Mesh {
+    let shape = |p: V3| {
+        // Uma ponta um pouco mais gorda que a outra.
+        let fat = 1.0 + 0.1 * p.x;
+        v3(p.x * 1.06, p.y * 0.6 * fat, p.z * 0.7 * fat - 0.3 * (-4.5 * p.x * p.x).exp() * (0.4 + 0.6 * p.z.max(0.0)) + 0.06)
+    };
+    let mut m = sphere(segments, rings);
+    for v in m.vertices.chunks_mut(6) {
+        let p = v3(v[0], v[1], v[2]);
+        // Normal pela deformação de dois vizinhos na esfera.
+        let side = if p.y.abs() > 0.9 { v3(1.0, 0.0, 0.0) } else { v3(0.0, 1.0, 0.0) };
+        let t = side.cross(p).normalized();
+        let b = p.cross(t);
+        let e = 0.01;
+        let at = |d: V3| shape((p + d * e).normalized());
+        let n = (at(t) - at(-t)).cross(at(b) - at(-b)).normalized();
+        let n = if n.dot(p) < 0.0 { -n } else { n };
+        let q = shape(p);
+        v.copy_from_slice(&[q.x, q.y, q.z, n.x, n.y, n.z]);
+    }
+    m
+}
+
 /// Anel de raio 1 no plano YZ (eixo X), ou um arco dele.
 pub fn torus(tube: f32, arc: f32, segments: u16, sides: u16) -> Mesh {
     let mut m = Mesh::default();
@@ -152,6 +176,7 @@ mod tests {
     fn meshes_are_well_formed() {
         let all = [
             sphere(36, 24),
+            bean(36, 24),
             torus(0.02, TAU, 96, 8),
             lathe(&[(0.0, 1.0), (1.0, 0.8), (0.5, 0.0)], true, 48),
             lathe(&[(1.0, 1.0), (1.0, 0.0)], false, 48),

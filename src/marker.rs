@@ -6,17 +6,22 @@ const KEY: &str = "bingo_wasm_marker";
 pub enum Marker {
     #[default]
     Chip,
-    Stamp,
+    Ball,
+    Coin,
     Bean,
+    Stamp,
 }
 
 impl Marker {
-    pub const ALL: [Marker; 3] = [Marker::Chip, Marker::Stamp, Marker::Bean];
+    pub const ALL: [Marker; 5] =
+        [Marker::Chip, Marker::Ball, Marker::Coin, Marker::Bean, Marker::Stamp];
 
     /// Usado na classe CSS (`mk-…`), no id dos botões e no armazenamento.
     pub fn key(self) -> &'static str {
         match self {
             Marker::Chip => "ficha",
+            Marker::Ball => "bola",
+            Marker::Coin => "moeda",
             Marker::Stamp => "carimbo",
             Marker::Bean => "feijao",
         }
@@ -25,9 +30,16 @@ impl Marker {
     pub fn label(self) -> &'static str {
         match self {
             Marker::Chip => "Ficha",
+            Marker::Ball => "Bola",
+            Marker::Coin => "Moeda",
             Marker::Stamp => "Carimbo",
             Marker::Bean => "Feijão",
         }
+    }
+
+    /// Peças que tapam a casa e trazem o número impresso nelas.
+    pub fn covers_number(self) -> bool {
+        matches!(self, Marker::Chip | Marker::Ball | Marker::Coin)
     }
 
     pub fn next(self) -> Marker {

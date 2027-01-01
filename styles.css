@@ -969,7 +969,26 @@ input,
   height: min(100cqh, 100cqw * 1.34);
   transform: perspective(1100px) rotateX(var(--tilt-x, 0deg)) rotateY(var(--tilt-y, 0deg));
   transition: transform 0.18s ease-out;
+}
+
+/* A sombra fica fora do canvas das peças, para não ser refeita a cada quadro. */
+.paper-body {
+  height: 100%;
   filter: drop-shadow(0 2px 0 #d9c8a4) drop-shadow(0 12px 14px rgba(2, 20, 14, 0.42));
+}
+
+/* Peças 3D: um canvas um pouco maior que o papel, para caírem de fora dele. */
+.marks-slot {
+  position: absolute;
+  z-index: 5;
+  inset: -26px -8px -40px;
+  pointer-events: none;
+}
+
+.marks-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
 }
 
 /* cada cartela sai com uma tinta, como nos blocos de papelaria */
@@ -1009,7 +1028,7 @@ input,
   --size: clamp(28px, min(13.5cqw, 10.5cqh), 58px);
   font-family: var(--display);
   font-weight: 800;
-    font-size: calc(var(--size) * 0.5);
+  font-size: calc(var(--size) * 0.5);
   letter-spacing: 0;
 }
 
@@ -1151,6 +1170,28 @@ input,
   background: linear-gradient(155deg, rgba(255, 255, 255, 0.5), transparent 36% 70%, rgba(80, 10, 5, 0.2));
 }
 
+/* Bola de bingo */
+.mk-bola .mark {
+  border-radius: 50%;
+  background:
+    radial-gradient(ellipse 34% 20% at 36% 17%, rgba(255, 255, 255, 0.85), transparent),
+    radial-gradient(circle at 50% 46%, #fffaf0 0 46%, transparent 49%),
+    radial-gradient(circle at 38% 28%, #ff7a5e, #d8331f 55%, #7f150b);
+  box-shadow: 0 5px 6px rgba(50, 20, 8, 0.45);
+}
+
+/* Moeda dourada */
+.mk-moeda .mark {
+  border-radius: 50%;
+  background:
+    radial-gradient(circle, transparent 0 51%, rgba(120, 70, 8, 0.55) 53% 55%, transparent 58%),
+    linear-gradient(145deg, #fff0b0, #f0b030 42%, #b87512 78%, #f2c155);
+  box-shadow:
+    inset 0 0 0 1.5px rgba(128, 74, 6, 0.6),
+    0 2px 0 #9a5f0c,
+    0 5px 6px rgba(50, 25, 5, 0.45);
+}
+
 /* Carimbo: tinta de feltro, mais forte na borda, que tinge o papel */
 .mk-carimbo .mark {
   border-radius: 47% 53% 51% 49% / 52% 47% 53% 48%;
@@ -1180,7 +1221,19 @@ input,
   z-index: 4;
 }
 
-.mk-ficha .mark-drop .mark {
+/* Com WebGL2 quem marca é a peça 3D; do CSS só fica a tinta do carimbo. */
+.marks-3d:not(.mk-carimbo) .mark {
+  display: none;
+}
+
+/* na casa livre a peça traz a própria estrela */
+.marks-3d:is(.mk-ficha, .mk-bola, .mk-moeda) .cell-free > * {
+  visibility: hidden;
+}
+
+.mk-ficha .mark-drop .mark,
+.mk-bola .mark-drop .mark,
+.mk-moeda .mark-drop .mark {
   animation: chipDrop 0.46s cubic-bezier(0.3, 0.1, 0.4, 1) both;
 }
 
@@ -1194,6 +1247,12 @@ input,
 
 .mk-carimbo .mark-drop .mark {
   animation: stampPress 0.34s cubic-bezier(0.2, 0.8, 0.3, 1) both;
+}
+
+/* a tinta aparece quando o carimbo encosta */
+.marks-3d.mk-carimbo .mark-drop .mark {
+  animation-duration: 0.2s;
+  animation-delay: 0.2s;
 }
 
 @keyframes stampPress {
@@ -1349,21 +1408,23 @@ input,
 
 .marker-picker {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 8px;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 6px;
 }
 
 .marker-option {
   display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 8px;
-  min-height: 48px;
+  gap: 4px;
+  min-height: 60px;
+  padding: 6px 2px;
   border: 2px solid transparent;
   border-radius: var(--radius-sm);
   background: var(--felt-well);
   color: var(--felt-ink);
-  font-size: 0.88rem;
+  font-size: 0.78rem;
   font-weight: 700;
   cursor: pointer;
 }
@@ -2295,7 +2356,12 @@ input,
     gap: 6px;
   }
 
+  .is-card-fit .marks-slot {
+    inset: -8px;
+  }
+
   .is-card-fit .marker-option {
+    min-height: 44px;
     font-size: 0;
   }
 

@@ -120,6 +120,7 @@ pub fn render() {
     with_app_ref(|app| {
         render_toasts(app);
         attach_scene(app);
+    attach_marks(app);
     });
 }
 
@@ -169,6 +170,30 @@ fn attach_scene(app: &App) {
         rolling: app.is_rolling,
         winning,
     });
+}
+
+/// Põe as peças 3D sobre a cartela que está na tela, se houver uma.
+fn attach_marks(app: &App) {
+    let stamped = app.fresh_mark.take();
+    let finished = app.winner.as_ref().filter(|_| app.phase == GamePhase::Finished);
+    let Some(card) = finished.map(|w| &w.card).or(app.my_card.as_ref()) else {
+        return;
+    };
+    if !scene::marks::available() {
+        return;
+    }
+    scene::marks::attach(
+        scene::marks::MarksInput {
+            marker: app.marker,
+            numbers: card.numbers,
+            marked: card.marked,
+            winning: card
+                .check_win(&app.drawn_numbers, app.mode)
+                .map(|w| w.winning_indices)
+                .unwrap_or_default(),
+        },
+        stamped,
+    );
 }
 
 pub fn render_toasts(app: &App) {
@@ -974,7 +999,7 @@ fn build_card_station(app: &App, card: &BingoCard) -> String {
         phase: app.phase,
         current: app.current_number,
         invalid: app.invalid_cell_idx,
-        fresh: app.fresh_mark.take(),
+        fresh: app.fresh_mark.get(),
         marker: app.marker,
     });
     let dock = if app.phase == GamePhase::Lobby {
@@ -1477,18 +1502,20 @@ fn build_card_paper(v: &CardView) -> String {
         .map(|&l| format!(r#"<span class="pball {}">{l}</span>"#, letter_color_class(l)))
         .collect();
     format!(
-        r#"<section class="bingo-paper-card ink-{ink} mk-{marker}" id="bingo-paper">
-            <div class="paper-sheet">
+        r#"<section class="bingo-paper-card ink-{ink} mk-{marker} {pieces}" id="bingo-paper">
+            <div class="paper-body"><div class="paper-sheet">
                 <div class="paper-head" aria-hidden="true">{heads}</div>
                 <div class="bingo-cells-grid" id="bingo-card-grid">{cells}</div>
                 <div class="paper-foot">
                     <span>{mode}</span>
                     <span class="paper-serial-badge">Nº {serial}</span>
                 </div>
-            </div>
+            </div></div>
+            <div id="marks-slot" class="marks-slot" aria-hidden="true"></div>
         </section>"#,
         ink = serial % 5,
         marker = v.marker.key(),
+        pieces = if scene::marks::available() { "marks-3d" } else { "marks-css" },
         mode = v.mode.label(),
     )
 }
@@ -2058,6 +2085,7 @@ fn bind_room_events(doc: &Document, phase: GamePhase, has_card: bool) {
             if let Some(root) = root.and_then(|r| r.dyn_into::<HtmlElement>().ok()) {
                 let _ = root.style().set_property("--tilt-x", &format!("{rx:.2}deg"));
                 let _ = root.style().set_property("--tilt-y", &format!("{ry:.2}deg"));
+                scene::marks::set_tilt(rx as f32, ry as f32);
             }
         });
     }
