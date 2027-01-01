@@ -174,11 +174,10 @@ pub fn init_app() -> Rc<RefCell<App>> {
         HomeTab::Join
     };
 
-    let auto_host = url_room.is_empty()
-        && saved_host
-            .as_ref()
-            .map(|h| h.auto_rejoin)
-            .unwrap_or(false);
+    let auto_host = saved_host
+        .as_ref()
+        .map(|h| h.auto_rejoin && (url_room.is_empty() || h.room_code == url_room))
+        .unwrap_or(false);
     let auto_player = if !auto_host {
         saved_player
             .as_ref()
@@ -287,6 +286,16 @@ fn install_lifecycle_listeners() {
             with_app(|app| app.on_foreground_or_online());
         }) as Box<dyn FnMut()>);
         let _ = window.add_event_listener_with_callback(evt, cb.as_ref().unchecked_ref());
+        cb.forget();
+    }
+
+    for unload_evt in ["beforeunload", "pagehide"] {
+        let cb = Closure::wrap(Box::new(move || {
+            with_app(|app| {
+                app.peer.destroy();
+            });
+        }) as Box<dyn FnMut()>);
+        let _ = window.add_event_listener_with_callback(unload_evt, cb.as_ref().unchecked_ref());
         cb.forget();
     }
 
@@ -659,12 +668,14 @@ impl App {
     fn start_host_peer(&mut self, resuming: bool) {
         let peer_id = room_code_to_peer_id(&self.room_code);
         let retry_gen = self.host_retry_gen;
+        let mut opened_once = false;
 
         let res = self.peer.start_peer(
             Some(&peer_id),
             move |assigned_id| {
                 with_app(|app| {
-                    let already_in_room = app.view == AppView::Room;
+                    let first_open = !opened_once;
+                    opened_once = true;
                     app.my_id = assigned_id;
                     app.connecting = false;
                     app.connected_to_host = true;
@@ -674,7 +685,7 @@ impl App {
                     app.sync_host_self_record();
                     app.rebuild_public_players();
                     app.persist_host_session(true);
-                    if !already_in_room {
+                    if first_open {
                         schedule_host_watchdog(retry_gen);
                         if resuming {
                             app.push_toast(
@@ -737,15 +748,17 @@ impl App {
             move |err_type, err_msg| {
                 let mut should_retry = false;
                 with_app(|app| {
+                    let in_host_room = app.role == Role::Host
+                        && (app.is_resuming_host || app.view == AppView::Room);
                     let can_retry_id = err_type == "unavailable-id"
-                        && (app.is_resuming_host || app.view == AppView::Room)
-                        && app.host_retry_count < 8;
-                    let transient_net = (app.role == Role::Host && app.view == AppView::Room)
+                        && in_host_room
+                        && app.host_retry_count < 24;
+                    let transient_net = in_host_room
                         && matches!(
                             err_type.as_str(),
                             "network" | "lost-connection" | "server-error" | "socket-error" | "disconnected"
                         )
-                        && app.host_retry_count < 8;
+                        && app.host_retry_count < 24;
 
                     if can_retry_id || transient_net {
                         app.host_retry_count += 1;
@@ -757,7 +770,21 @@ impl App {
                     } else {
                         app.connecting = false;
                         app.is_resuming_host = false;
-                        if err_type == "unavailable-id" {
+                        if in_host_room {
+                            app.connected_to_host = false;
+                            if err_type == "unavailable-id" || !app.peer.is_active() {
+                                app.peer.destroy();
+                            }
+                            if err_type == "unavailable-id" {
+                                app.push_toast(
+                                    "error",
+                                    "Sinal da sala ocupado",
+                                    "Não foi possível retomar o sinal da sala ainda. Toque em Reconectar para tentar novamente.",
+                                );
+                            } else {
+                                app.push_toast("error", "Erro na conexão", err_msg);
+                            }
+                        } else if err_type == "unavailable-id" {
                             app.home_error =
                                 Some("Código em uso, tente criar ou retomar novamente.".to_string());
                             app.peer.destroy();
@@ -773,7 +800,7 @@ impl App {
                     }
                 });
                 if should_retry {
-                    schedule_timeout(1500, move || {
+                    schedule_timeout(2000, move || {
                         with_app(|app| {
                             if app.role == Role::Host && app.host_retry_gen == retry_gen {
                                 if app.peer.is_active() && app.peer.is_disconnected() {
@@ -793,9 +820,14 @@ impl App {
         if let Err(e) = res {
             self.connecting = false;
             self.is_resuming_host = false;
-            self.role = Role::None;
-            self.view = AppView::Home;
-            self.home_error = Some(e);
+            if resuming || self.view == AppView::Room {
+                self.connected_to_host = false;
+                self.push_toast("error", "Erro na conexão", e);
+            } else {
+                self.role = Role::None;
+                self.view = AppView::Home;
+                self.home_error = Some(e);
+            }
             render_now();
         }
     }
@@ -877,7 +909,21 @@ impl App {
 
     pub fn manual_reconnect(&mut self) {
         if self.role == Role::Host && self.view == AppView::Room {
-            self.ensure_host_signaling();
+            self.host_retry_count = 0;
+            self.host_retry_gen += 1;
+            self.is_resuming_host = true;
+            self.connected_to_host = false;
+            self.connecting = true;
+            if !self.peer.is_active() {
+                self.start_host_peer(true);
+            } else if self.peer.is_disconnected() {
+                self.peer.reconnect_if_disconnected();
+            } else {
+                self.connecting = false;
+                self.connected_to_host = true;
+                self.is_resuming_host = false;
+            }
+            render_now();
             return;
         }
         if self.role != Role::Player || self.view != AppView::Room {
