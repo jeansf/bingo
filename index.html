@@ -22,6 +22,14 @@
     </div>
   </div>
 
+  <script>
+    // Opcional: servidores próprios. Um TURN dedicado deixa a conexão mais confiável em redes
+    // móveis e corporativas do que os retransmissores públicos usados por padrão.
+    // window.BINGO_NET = {
+    //   iceServers: [{ urls: 'turn:turn.exemplo.com:3478', username: 'usuario', credential: 'senha' }],
+    //   peer: { host: 'peer.exemplo.com', port: 443, path: '/', secure: true },
+    // };
+  </script>
   <script src="./vendor/peerjs.min.js"></script>
   <script type="module">
     import init from './pkg/bingo_wasm.js?v=__BUILD_VER__';

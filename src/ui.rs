@@ -6,10 +6,12 @@ use web_sys::{
 };
 
 use crate::app::{
-    copy_text_to_clipboard, render_now, share_url_for_room, with_app, with_app_ref, App, AppView,
+    render_now, share_url_for_room, with_app, with_app_ref, App, AppView,
     HomeTab, Role, RoomTab, SlideDir,
 };
 use crate::audio;
+use crate::platform;
+use crate::scene;
 use crate::bingo::{letter_color_class, letter_for, BingoCard, BingoMode, GamePhase};
 
 fn consume_slide_class(app: &App) -> &'static str {
@@ -109,6 +111,44 @@ pub fn render() {
 
     with_app_ref(|app| {
         render_toasts(app);
+        attach_scene(app);
+    });
+}
+
+/// Qual cena 3D a tela atual mostra. `None` quando não há cena nela.
+fn scene_mode(app: &App) -> Option<scene::Mode> {
+    let mode = match (app.view, app.phase, app.room_tab) {
+        (AppView::Home, _, _) => scene::Mode::Home,
+        (_, GamePhase::Finished, _) => scene::Mode::Winner,
+        (_, GamePhase::Playing, RoomTab::Draw) => scene::Mode::Globe,
+        (_, GamePhase::Playing, _) => scene::Mode::Rail,
+        (_, GamePhase::Lobby, _) => return None,
+    };
+    scene::available().then_some(mode)
+}
+
+fn attach_scene(app: &App) {
+    let Some(mode) = scene_mode(app) else {
+        return;
+    };
+    let winning = app
+        .winner
+        .as_ref()
+        .filter(|_| mode == scene::Mode::Winner)
+        .map(|w| {
+            w.winning_indices
+                .iter()
+                .map(|&i| w.card.numbers[i])
+                .filter(|&n| n != 0)
+                .take(12)
+                .collect()
+        })
+        .unwrap_or_default();
+    scene::attach(scene::SceneInput {
+        mode,
+        drawn: app.drawn_numbers.clone(),
+        rolling: app.is_rolling,
+        winning,
     });
 }
 
@@ -312,17 +352,23 @@ fn build_home_html(app: &App) -> String {
         ""
     };
 
+    let brand_balls = match scene_mode(app) {
+        Some(mode) => scene::slot_html(mode),
+        None => r#"<div class="brand-balls" aria-hidden="true">
+                <span class="mini-ball ball-b">B</span>
+                <span class="mini-ball ball-i">I</span>
+                <span class="mini-ball ball-n">N</span>
+                <span class="mini-ball ball-g">G</span>
+                <span class="mini-ball ball-o">O</span>
+            </div>"#
+            .to_string(),
+    };
+
     format!(
         r#"<div class="page-shell home-shell">
             <header class="hero-header">
                 <div class="brand-lockup">
-                    <div class="brand-balls" aria-hidden="true">
-                        <span class="mini-ball ball-b">B</span>
-                        <span class="mini-ball ball-i">I</span>
-                        <span class="mini-ball ball-n">N</span>
-                        <span class="mini-ball ball-g">G</span>
-                        <span class="mini-ball ball-o">O</span>
-                    </div>
+                    {brand_balls}
                     <h1>Bingo ao Vivo</h1>
                 </div>
                 <p class="hero-subtitle">
@@ -439,6 +485,122 @@ fn icon_users() -> &'static str {
     r#"<svg class="ui-icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>"#
 }
 
+fn icon_share() -> &'static str {
+    r#"<svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.6" y1="13.5" x2="15.4" y2="17.5"/><line x1="15.4" y1="6.5" x2="8.6" y2="10.5"/></svg>"#
+}
+
+/// (classe CSS, barras acesas, descrição) do indicador de conexão.
+fn connection_quality(app: &App) -> (&'static str, String) {
+    if !app.is_connected() {
+        return ("sig-off", "Reconectando".to_string());
+    }
+    match app.link.rtt_ms {
+        // O dono só tem a sinalização; quem mede latência são os jogadores.
+        None => ("sig-3", "Conectado".to_string()),
+        Some(ms) if ms < 150 => ("sig-3", format!("Conexão ótima ({ms} ms)")),
+        Some(ms) if ms < 400 => ("sig-2", format!("Conexão razoável ({ms} ms)")),
+        Some(ms) => ("sig-1", format!("Conexão lenta ({ms} ms)")),
+    }
+}
+
+pub fn refresh_connection_indicator(app: &App) {
+    let Some(el) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.get_element_by_id("conn-indicator"))
+    else {
+        return;
+    };
+    let (cls, label) = connection_quality(app);
+    el.set_class_name(&format!("conn-signal {cls}"));
+    let _ = el.set_attribute("title", &label);
+    let _ = el.set_attribute("aria-label", &label);
+}
+
+fn build_reconnect_banner(app: &App) -> String {
+    let (msg, action, cls) = if app.replaced {
+        (
+            "Sua cartela foi aberta em outra aba ou aparelho.",
+            "Usar aqui",
+            "",
+        )
+    } else if app.is_connected() {
+        return String::new();
+    } else if !platform::is_browser_online() {
+        (
+            "Você está sem internet. Voltamos sozinhos quando ela voltar.",
+            "Tentar",
+            "reconnect-offline",
+        )
+    } else if app.host_left {
+        (
+            "O dono saiu da sala. Se ele voltar, você reconecta automaticamente.",
+            "Tentar",
+            "",
+        )
+    } else if app.role == Role::Host {
+        (
+            "Reconectando sinal da sala... quem já entrou continua jogando",
+            "Reconectar",
+            "",
+        )
+    } else {
+        (
+            "Reconectando à sala... sua cartela está salva",
+            "Reconectar",
+            "",
+        )
+    };
+    format!(
+        r#"<div id="reconnect-banner" class="reconnect-bar {cls}" role="status">
+            <span>{msg}</span>
+            <button id="btn-manual-reconnect" class="btn btn-primary btn-xs">{action}</button>
+        </div>"#
+    )
+}
+
+/// QR code como um único `<path>`, gerado localmente (o link da sala não passa por terceiros).
+fn build_qr_svg(text: &str) -> String {
+    use qrcodegen::{QrCode, QrCodeEcc};
+    let Ok(qr) = QrCode::encode_text(text, QrCodeEcc::Medium) else {
+        return String::new();
+    };
+    const QUIET: i32 = 3;
+    let size = qr.size() + QUIET * 2;
+    let mut path = String::new();
+    for y in 0..qr.size() {
+        for x in 0..qr.size() {
+            if qr.get_module(x, y) {
+                path.push_str(&format!("M{},{}h1v1h-1z", x + QUIET, y + QUIET));
+            }
+        }
+    }
+    format!(
+        r##"<svg class="invite-qr" viewBox="0 0 {size} {size}" role="img" aria-label="QR code para entrar na sala" shape-rendering="crispEdges"><rect width="{size}" height="{size}" fill="#fff"/><path d="{path}" fill="#2c241b"/></svg>"##
+    )
+}
+
+fn build_invite_panel(app: &App) -> String {
+    let action = if platform::can_share() {
+        "Compartilhar convite"
+    } else {
+        "Copiar link de convite"
+    };
+    format!(
+        r#"<section class="panel-card invite-panel">
+            {qr}
+            <div class="invite-info">
+                <h3>Chame a galera</h3>
+                <p>Aponte a câmera para o QR code ou digite o código</p>
+                <strong class="invite-code">{code}</strong>
+                <button id="btn-share-invite" class="btn btn-soft btn-sm">{ic}<span>{action}</span></button>
+            </div>
+        </section>"#,
+        qr = build_qr_svg(&share_url_for_room(&app.room_code)),
+        code = escape_html(&app.room_code),
+        ic = icon_share(),
+    )
+}
+
 fn build_room_html(app: &App, animate_ball: bool) -> String {
     let is_host = app.role == Role::Host;
     let role_badge = if is_host {
@@ -447,11 +609,10 @@ fn build_room_html(app: &App, animate_ball: bool) -> String {
         r#"<span class="role-tag role-tag-player">Jogador</span>"#
     };
 
-    let conn_dot = if app.connected_to_host {
-        r#"<span class="conn-dot-only conn-online" title="Conectado" aria-label="Conectado"></span>"#
-    } else {
-        r#"<span class="conn-dot-only conn-offline" title="Reconectando" aria-label="Reconectando"></span>"#
-    };
+    let (signal_cls, signal_label) = connection_quality(app);
+    let conn_dot = format!(
+        r#"<span id="conn-indicator" class="conn-signal {signal_cls}" role="img" title="{signal_label}" aria-label="{signal_label}"><i></i><i></i><i></i></span>"#
+    );
 
     let mute_icon = if app.muted { icon_sound_off() } else { icon_sound_on() };
     let mute_title = if app.muted { "Ativar som" } else { "Silenciar som" };
@@ -497,7 +658,11 @@ fn build_room_html(app: &App, animate_ball: bool) -> String {
         let tab_content = match app.room_tab {
             RoomTab::Card => build_card_tab_html(app),
             RoomTab::Draw => build_draw_tab_html(app, animate_ball),
-            RoomTab::Players => build_players_panel(&app.players, &app.my_id, app.phase),
+            RoomTab::Players => format!(
+                r#"<div class="players-tab">{}{}</div>"#,
+                build_invite_panel(app),
+                build_players_panel(&app.players, &app.my_id, app.phase),
+            ),
         };
         format!(
             r#"{tabs_bar}
@@ -507,21 +672,7 @@ fn build_room_html(app: &App, animate_ball: bool) -> String {
         )
     };
 
-    let reconnect_banner = if !app.connected_to_host {
-        let msg = if is_host {
-            "Reconectando sinal da sala..."
-        } else {
-            "Reconectando à sala... sua cartela está salva"
-        };
-        format!(
-            r#"<div id="reconnect-banner" class="reconnect-bar" role="status">
-                <span>{msg}</span>
-                <button id="btn-manual-reconnect" class="btn btn-primary btn-xs">Reconectar</button>
-            </div>"#
-        )
-    } else {
-        String::new()
-    };
+    let reconnect_banner = build_reconnect_banner(app);
 
     format!(
         r#"<div class="page-shell room-shell">
@@ -532,7 +683,7 @@ fn build_room_html(app: &App, animate_ball: bool) -> String {
                         <strong class="room-code-value" id="display-room-code">{code}</strong>
                         <button id="btn-copy-code" class="micro-icon-btn" title="Copiar código" aria-label="Copiar código">{copy_ic}</button>
                     </div>
-                    <button id="btn-copy-link" class="icon-btn btn-soft" title="Copiar link de convite" aria-label="Copiar link de convite">{link_ic}</button>
+                    <button id="btn-copy-link" class="icon-btn btn-soft" title="Convidar para a sala" aria-label="Convidar para a sala">{link_ic}</button>
                     {role_badge}
                 </div>
 
@@ -577,6 +728,10 @@ fn build_live_ball_rail(app: &App, animate_ball: bool) -> String {
             <span class="mini-chute-neck"></span>
         </div>"#
     );
+
+    if let Some(mode) = scene_mode(app) {
+        return build_scene_rail(app, mode, &recent_slots, animate_ball);
+    }
 
     if app.is_rolling {
         return format!(
@@ -650,6 +805,40 @@ fn build_live_ball_rail(app: &App, animate_ball: bool) -> String {
             </div>"#
         ),
     }
+}
+
+/// Barra da aba Cartela com a bola atual em 3D. O texto ao lado repete o número
+/// para leitores de tela e para quem só bate o olho.
+fn build_scene_rail(app: &App, mode: scene::Mode, recent_slots: &str, animate_ball: bool) -> String {
+    let current = app.current_number.filter(|_| !app.is_rolling);
+    let on_card = current
+        .zip(app.my_card.as_ref())
+        .is_some_and(|(n, c)| c.contains_number(n));
+    let (caption, caption_cls) = match current {
+        Some(n) => (format!("{}-{:02}", letter_for(n), n), ""),
+        None if app.is_rolling => ("Sorteando".to_string(), "rail-caption-soft"),
+        None => ("Aguarde".to_string(), "rail-caption-soft"),
+    };
+    format!(
+        r#"<div id="ball-rail" class="ball-rail {hit_cls} {rolling_cls}" data-seq="{seq}">
+            {slot}
+            <strong class="rail-caption {caption_cls}" aria-live="polite">{caption}</strong>
+            <div class="rail-track-surface">
+                <div class="rail-history-track {shift_cls}">{recent_slots}</div>
+            </div>
+            <div class="rail-end-meta">
+                {hit_chip}
+                <span class="rail-count">{count}/75</span>
+            </div>
+        </div>"#,
+        hit_cls = if on_card { "rail-ball-hit" } else { "" },
+        rolling_cls = if app.is_rolling { "ball-rail-rolling" } else { "" },
+        seq = app.last_draw_alert.as_ref().map(|a| a.seq).unwrap_or(0),
+        slot = scene::slot_html(mode),
+        shift_cls = if animate_ball { "rail-track-shift" } else { "" },
+        hit_chip = if on_card { r#"<span class="rail-hit-chip">Na cartela</span>"# } else { "" },
+        count = app.drawn_numbers.len(),
+    )
 }
 
 fn build_rail_slots_html(drawn: &[u8], skip_latest: bool) -> String {
@@ -771,6 +960,7 @@ fn build_card_tab_html(app: &App) -> String {
             app.phase,
             app.current_number,
             app.invalid_cell_idx,
+            app.fresh_mark.take(),
         ),
         None => r#"<section class="panel-card spectator-card">
             <h3>Modo Apresentador</h3>
@@ -899,8 +1089,12 @@ fn build_draw_tab_html(app: &App, animate_ball: bool) -> String {
                             <button id="btn-toggle-host-card" class="btn btn-soft btn-full">{toggle_card_label}</button>
                         </div>
                     </section>
-                    {players}
+                    <div class="lobby-side">
+                        {invite}
+                        {players}
+                    </div>
                 </div>"#,
+                invite = build_invite_panel(app),
                 players = build_players_panel(&app.players, &app.my_id, app.phase),
             );
         } else {
@@ -948,12 +1142,25 @@ fn build_draw_tab_html(app: &App, animate_ball: bool) -> String {
         }
     };
 
-    let drum_html = build_globe_drum_html(
-        app.is_rolling,
-        &hero_ball_html,
-        &app.drawn_numbers,
-        animate_ball,
-    );
+    let drum_html = match scene_mode(app) {
+        Some(mode) => {
+            let status = match app.current_number {
+                _ if app.is_rolling => "Sorteando bola".to_string(),
+                Some(n) => format!("Bola {}-{:02}", letter_for(n), n),
+                None => "Nenhuma bola sorteada".to_string(),
+            };
+            format!(
+                r#"{}<span class="sr-only" aria-live="polite">{status}</span>"#,
+                scene::slot_html(mode)
+            )
+        }
+        None => build_globe_drum_html(
+            app.is_rolling,
+            &hero_ball_html,
+            &app.drawn_numbers,
+            animate_ball,
+        ),
+    };
     let drawn_count = app.drawn_numbers.len();
     let hit_card_btn = if !app.is_rolling {
         match (app.current_number, app.my_card.as_ref()) {
@@ -1052,6 +1259,7 @@ fn build_finished_html(app: &App) -> String {
             GamePhase::Finished,
             None,
             None,
+            None,
         );
 
         let host_next_btn = if app.role == Role::Host {
@@ -1062,6 +1270,7 @@ fn build_finished_html(app: &App) -> String {
 
         format!(
             r#"<section class="panel-card winner-showcase">
+                {trophy}
                 <div class="winner-badge">BINGO CONFIRMADO</div>
                 <h2>{heading}</h2>
                 <p class="winner-details">
@@ -1074,6 +1283,7 @@ fn build_finished_html(app: &App) -> String {
                     {card_mini}
                 </div>
             </section>"#,
+            trophy = scene_mode(app).map(scene::slot_html).unwrap_or_default(),
             name = escape_html(&w.player_name),
             pattern = escape_html(&w.pattern_label),
             count = app.drawn_numbers.len(),
@@ -1099,6 +1309,7 @@ fn build_card_panel(
     phase: GamePhase,
     current_number: Option<u8>,
     invalid_cell_idx: Option<usize>,
+    fresh_mark: Option<usize>,
 ) -> String {
     let win_opt = card.check_win(drawn_numbers, mode);
     let winning_indices: Vec<usize> = win_opt
@@ -1130,6 +1341,9 @@ fn build_card_panel(
         }
         if is_marked {
             classes.push("cell-marked");
+        }
+        if is_marked && fresh_mark == Some(idx) {
+            classes.push("chip-drop");
         }
         if is_latest_drawn && !is_marked {
             classes.push("cell-hint-pulse");
@@ -1206,7 +1420,7 @@ fn build_card_panel(
     };
 
     format!(
-        r#"<section class="bingo-paper-card">
+        r#"<section class="bingo-paper-card" id="bingo-paper">
             <div class="paper-card-top">
                 <span class="paper-brand">BINGO • {mode_label}</span>
                 <span class="paper-serial-badge">#{serial}</span>
@@ -1274,6 +1488,17 @@ fn build_players_panel(
             )
         };
 
+        let ping = match p.ping_ms {
+            Some(ms) if p.connected => {
+                let cls = if ms < 150 { "ping-good" } else if ms < 400 { "ping-fair" } else { "ping-slow" };
+                format!(r#"<span class="player-ping {cls}" title="Latência">{ms} ms</span>"#)
+            }
+            _ if !p.connected => {
+                r#"<span class="player-ping ping-off">offline</span>"#.to_string()
+            }
+            _ => String::new(),
+        };
+
         rows.push_str(&format!(
             r#"<li class="player-row">
                 <div class="player-avatar">{initial}<span class="avatar-dot {status_dot}"></span></div>
@@ -1282,6 +1507,7 @@ fn build_players_panel(
                         <strong>{name}{me_tag}</strong>
                         {host_tag}
                     </div>
+                    {ping}
                 </div>
                 {progress}
             </li>"#,
@@ -1454,6 +1680,10 @@ fn should_ignore_swipe_target(target: Option<web_sys::EventTarget>) -> bool {
     let Ok(el) = target.dyn_into::<Element>() else {
         return false;
     };
+    // Arrastar sobre a cena gira a câmera, não troca de aba.
+    if el.closest("#scene-slot").ok().flatten().is_some() {
+        return true;
+    }
     let tag = el.tag_name();
     tag == "INPUT" || tag == "SELECT" || tag == "TEXTAREA"
 }
@@ -1664,18 +1894,18 @@ fn bind_room_events(doc: &Document, phase: GamePhase, has_card: bool) {
     });
 
     add_listener(doc, "btn-copy-link", "click", |_| {
-        with_app(|app| {
-            let link = share_url_for_room(&app.room_code);
-            copy_text_to_clipboard(&link);
-            app.push_toast("success", "Link copiado!", "Envie o link para quem for jogar.");
-        });
+        with_app_ref(|app| app.share_invite());
+    });
+
+    add_listener(doc, "btn-share-invite", "click", |_| {
+        with_app_ref(|app| app.share_invite());
     });
 
     add_listener(doc, "btn-copy-code", "click", |_| {
-        with_app(|app| {
+        with_app_ref(|app| {
             let code = app.room_code.clone();
-            copy_text_to_clipboard(&code);
-            app.push_toast("success", "Código copiado!", format!("Código {} copiado.", code));
+            let body = format!("Código {code} copiado.");
+            app.copy_to_clipboard(code, "Código copiado!", body);
         });
     });
 
@@ -1763,6 +1993,34 @@ fn bind_room_events(doc: &Document, phase: GamePhase, has_card: bool) {
     add_listener(doc, "btn-new-round", "click", |_| {
         with_app(|app| app.start_new_round());
     });
+
+    // Com mouse, a cartela inclina na direção do ponteiro. As variáveis ficam no #app-root,
+    // que sobrevive aos re-renders, para a inclinação não saltar a cada marcação.
+    for evt in ["pointermove", "pointerleave"] {
+        add_listener(doc, "bingo-paper", evt, move |e| {
+            let Ok(pe) = e.dyn_into::<PointerEvent>() else {
+                return;
+            };
+            if pe.pointer_type() != "mouse" {
+                return;
+            }
+            let Some(el) = pe.current_target().and_then(|t| t.dyn_into::<HtmlElement>().ok()) else {
+                return;
+            };
+            let (mut rx, mut ry) = (0.0, 0.0);
+            if evt == "pointermove" {
+                let rect = el.get_bounding_client_rect();
+                let fx = (pe.client_x() as f64 - rect.left()) / rect.width().max(1.0) - 0.5;
+                let fy = (pe.client_y() as f64 - rect.top()) / rect.height().max(1.0) - 0.5;
+                (rx, ry) = (-fy.clamp(-0.5, 0.5) * 7.0, fx.clamp(-0.5, 0.5) * 9.0);
+            }
+            let root = el.closest("#app-root").ok().flatten();
+            if let Some(root) = root.and_then(|r| r.dyn_into::<HtmlElement>().ok()) {
+                let _ = root.style().set_property("--tilt-x", &format!("{rx:.2}deg"));
+                let _ = root.style().set_property("--tilt-y", &format!("{ry:.2}deg"));
+            }
+        });
+    }
 
     if phase == GamePhase::Playing && has_card {
         add_listener(doc, "bingo-card-grid", "click", |e| {

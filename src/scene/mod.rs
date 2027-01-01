@@ -1,0 +1,831 @@
+//! Cena 3D do jogo. Um único `<canvas>` WebGL vive fora do ciclo de `innerHTML` da interface:
+//! a cada render ele é recolocado no `#scene-slot` da tela atual, sem perder contexto nem animação.
+//! Sem WebGL2, `available()` é falso e a interface usa o globo em CSS.
+
+mod gl;
+mod math;
+mod mesh;
+mod physics;
+
+use std::cell::{Cell, RefCell};
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
+use wasm_bindgen::prelude::*;
+use wasm_bindgen::JsCast;
+use web_sys::{HtmlCanvasElement, PointerEvent};
+
+use crate::bingo::letter_for;
+use crate::platform;
+use gl::{Batch, Frame, Instance, Renderer, NO_TILE, TILE_LETTERS, TILE_UNKNOWN};
+use math::{ease_out, look_at, mat_mul, perspective, smoothstep, trs, v3, Quat, V3};
+use physics::{Drum, BALL_R};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// As cinco bolas B-I-N-G-O da tela inicial.
+    Home,
+    /// O globo de sorteio completo.
+    Globe,
+    /// Uma bola só, na barra da aba Cartela.
+    Rail,
+    /// Troféu com os números vencedores em órbita.
+    Winner,
+}
+
+pub struct SceneInput {
+    pub mode: Mode,
+    pub drawn: Vec<u8>,
+    pub rolling: bool,
+    pub winning: Vec<u8>,
+}
+
+const SPHERE: usize = 0;
+const WIRE: usize = 1;
+const ROD: usize = 2;
+const DISC: usize = 3;
+const FUNNEL: usize = 4;
+const TROUGH: usize = 5;
+const CUP: usize = 6;
+const GROUND: usize = 7;
+const TROPHY: usize = 8;
+const HANDLE: usize = 9;
+const POST: usize = 10;
+
+const DRUM_CENTER: V3 = v3(0.0, 1.42, 0.0);
+const HERO_R: f32 = 0.42;
+const SLOT_R: f32 = 0.2;
+const HISTORY: usize = 4;
+const REVEAL_SECS: f32 = 1.25;
+
+const BRASS: [f32; 4] = [0.78, 0.52, 0.2, 1.0];
+const WOOD: [f32; 4] = [0.115, 0.036, 0.013, 0.0];
+const GOLD: [f32; 4] = [0.95, 0.62, 0.17, 1.0];
+
+struct Reveal {
+    num: u8,
+    /// Progresso de 0 a 1.
+    t: f32,
+    from: V3,
+    rot: Quat,
+}
+
+struct Scene {
+    canvas: HtmlCanvasElement,
+    renderer: Option<Renderer>,
+    mode: Mode,
+    mode_time: f32,
+    drum: Option<Drum>,
+    drawn: Vec<u8>,
+    rolling: bool,
+    winning: Vec<u8>,
+    reveal: Option<Reveal>,
+    rail_angle: f32,
+    rail_tile: u8,
+    home_spin: [f32; 5],
+    yaw: f32,
+    pitch: f32,
+    dragging: Option<(f32, f32)>,
+    last_ts: f64,
+    slow_frames: f32,
+    /// 2 = completo, 1 = resolução menor, 0 = também sem sombras.
+    quality: u8,
+    reduced_motion: bool,
+}
+
+thread_local! {
+    static SCENE: RefCell<Option<Scene>> = const { RefCell::new(None) };
+    static TRIED: Cell<bool> = const { Cell::new(false) };
+    static FRAME_PENDING: Cell<bool> = const { Cell::new(false) };
+    static FRAME_CB: RefCell<Option<Closure<dyn FnMut(f64)>>> = const { RefCell::new(None) };
+}
+
+fn build_meshes() -> Vec<mesh::Mesh> {
+    vec![
+        mesh::sphere(40, 26),
+        mesh::torus(0.016, TAU, 96, 6),
+        mesh::lathe(&[(0.0, 0.5), (1.0, 0.5), (1.0, -0.5), (0.0, -0.5)], false, 20),
+        mesh::lathe(
+            &[(0.0, 1.0), (0.93, 1.0), (0.97, 0.9), (1.0, 0.6), (1.0, 0.0)],
+            false,
+            64,
+        ),
+        mesh::lathe(
+            &[(0.34, 1.0), (0.38, 1.0), (0.38, 0.86), (0.25, 0.3), (0.25, 0.0), (0.2, 0.0), (0.2, 0.3), (0.34, 1.0)],
+            false,
+            36,
+        ),
+        mesh::trough(0.14),
+        mesh::lathe(
+            &[(0.25, 0.05), (0.29, 0.13), (0.33, 0.13), (0.36, 0.0)],
+            false,
+            36,
+        ),
+        mesh::ground(),
+        mesh::lathe(
+            &[
+                (0.0, 1.12), (0.28, 1.16), (0.47, 1.34), (0.57, 1.62), (0.62, 1.92), (0.66, 1.95),
+                (0.69, 1.92), (0.65, 1.62), (0.55, 1.28), (0.36, 1.05), (0.15, 0.94), (0.09, 0.84),
+                (0.08, 0.68), (0.15, 0.61), (0.15, 0.56), (0.08, 0.49), (0.12, 0.41), (0.32, 0.33),
+                (0.37, 0.28),
+            ],
+            true,
+            56,
+        ),
+        mesh::torus(0.14, PI * 1.15, 40, 12),
+        mesh::lathe(
+            &[(0.0, 1.03), (0.05, 1.02), (0.075, 0.96), (0.055, 0.9), (0.05, 0.5), (0.075, 0.08), (0.13, 0.0)],
+            true,
+            20,
+        ),
+    ]
+}
+
+/// Cor linear de cada letra, a mesma da folha de estilo.
+fn letter_color(letter: char) -> [f32; 3] {
+    let srgb: [f32; 3] = match letter {
+        'B' => [0.106, 0.408, 0.855],
+        'I' => [0.894, 0.259, 0.145],
+        'N' => [0.93, 0.62, 0.04],
+        'G' => [0.109, 0.60, 0.40],
+        'O' => [0.094, 0.514, 0.584],
+        _ => [0.62, 0.58, 0.51],
+    };
+    srgb.map(|c| c.powf(2.2))
+}
+
+fn ball_instance(num: u8, pos: V3, rot: Quat, radius: f32, ao: f32) -> Instance {
+    let [r, g, b] = letter_color(letter_for(num));
+    Instance {
+        model: trs(pos, rot, v3(radius, radius, radius)),
+        color: [r, g, b, 0.0],
+        extra: [num as f32 - 1.0, ao, 0.04, 0.0],
+    }
+}
+
+fn part(pos: V3, rot: Quat, scale: V3, color: [f32; 4], rough: f32) -> Instance {
+    Instance {
+        model: trs(pos, rot, scale),
+        color,
+        extra: [NO_TILE, 1.0, rough, 0.0],
+    }
+}
+
+fn uniform(s: f32) -> V3 {
+    v3(s, s, s)
+}
+
+fn rot_x(a: f32) -> Quat {
+    Quat::axis_angle(v3(1.0, 0.0, 0.0), a)
+}
+fn rot_y(a: f32) -> Quat {
+    Quat::axis_angle(v3(0.0, 1.0, 0.0), a)
+}
+fn rot_z(a: f32) -> Quat {
+    Quat::axis_angle(v3(0.0, 0.0, 1.0), a)
+}
+
+/// Lugar e raio de cada bola já sorteada: 0 é a atual, no copo; as demais descansam na calha.
+fn tray_slot(i: usize) -> (V3, f32) {
+    if i == 0 {
+        (v3(-1.0, 0.44, 1.25), HERO_R)
+    } else {
+        (v3(-0.22 + (i as f32 - 1.0) * 0.47, 0.235, 1.25), SLOT_R)
+    }
+}
+
+impl Scene {
+    fn new() -> Option<Self> {
+        let canvas: HtmlCanvasElement = web_sys::window()?
+            .document()?
+            .create_element("canvas")
+            .ok()?
+            .dyn_into()
+            .ok()?;
+        canvas.set_class_name("scene-canvas");
+        let _ = canvas.set_attribute("aria-hidden", "true");
+        let renderer = match Renderer::new(&canvas, &build_meshes()) {
+            Ok(r) => r,
+            Err(e) => {
+                web_sys::console::info_2(&JsValue::from_str("3D desativado:"), &e);
+                return None;
+            }
+        };
+        Some(Self {
+            canvas,
+            renderer: Some(renderer),
+            mode: Mode::Home,
+            mode_time: 0.0,
+            drum: None,
+            drawn: Vec::new(),
+            rolling: false,
+            winning: Vec::new(),
+            reveal: None,
+            rail_angle: 0.0,
+            rail_tile: TILE_UNKNOWN as u8 + 1,
+            home_spin: [0.0; 5],
+            yaw: 0.0,
+            pitch: 0.0,
+            dragging: None,
+            last_ts: 0.0,
+            slow_frames: 0.0,
+            quality: 2,
+            reduced_motion: platform::prefers_reduced_motion(),
+        })
+    }
+
+    fn apply(&mut self, input: SceneInput) {
+        let same_mode = self.mode == input.mode;
+        if !same_mode {
+            self.mode = input.mode;
+            self.mode_time = 0.0;
+            self.reveal = None;
+            self.yaw = 0.0;
+            self.pitch = 0.0;
+            self.dragging = None;
+        }
+        let new_ball = input
+            .drawn
+            .split_last()
+            .filter(|(_, rest)| same_mode && *rest == self.drawn.as_slice())
+            .map(|(&n, _)| n);
+
+        if self.mode == Mode::Globe {
+            let drum = self.drum.get_or_insert_with(|| {
+                let mut d = Drum::new((js_sys::Math::random() * 4e9) as u32);
+                d.set_remaining(&input.drawn);
+                d.settle();
+                d
+            });
+            drum.spinning = input.rolling && !self.reduced_motion;
+            if let Some(num) = new_ball {
+                let (from, rot) = drum
+                    .take(num)
+                    .map(|b| (b.pos + DRUM_CENTER, b.rot))
+                    .unwrap_or((DRUM_CENTER, Quat::IDENTITY));
+                self.reveal = Some(Reveal { num, t: 0.0, from, rot });
+            }
+            drum.set_remaining(&input.drawn);
+        } else if let (Mode::Rail, Some(num)) = (self.mode, new_ball) {
+            self.reveal = Some(Reveal {
+                num,
+                t: 0.0,
+                from: V3::ZERO,
+                rot: rot_x(self.rail_angle),
+            });
+        }
+        if self.drawn != input.drawn && new_ball.is_none() {
+            self.reveal = None;
+        }
+        if self.reduced_motion {
+            self.reveal = None;
+        }
+        self.drawn = input.drawn;
+        self.rolling = input.rolling;
+        self.winning = input.winning;
+    }
+
+    /// Avança as animações. Devolve `false` quando não há mais nada se mexendo.
+    fn update(&mut self, dt: f32) -> bool {
+        self.mode_time += dt;
+        let mut active = false;
+
+        if self.dragging.is_some() {
+            active = true;
+        } else if self.mode == Mode::Winner && !self.reduced_motion {
+            self.yaw += dt * 0.35;
+        } else if self.mode != Mode::Home && (self.yaw.abs() > 0.002 || self.pitch.abs() > 0.002) {
+            // Volta sozinho para a posição em que os números ficam legíveis.
+            let k = (-dt * 3.5).exp();
+            self.yaw *= k;
+            self.pitch *= k;
+            active = true;
+        }
+
+        if let Some(r) = self.reveal.as_mut() {
+            let secs = if self.mode == Mode::Rail { 0.6 } else { REVEAL_SECS };
+            r.t += dt / secs;
+            if r.t >= 1.0 {
+                self.reveal = None;
+            }
+            active = true;
+        }
+
+        match self.mode {
+            Mode::Home => {
+                for s in &mut self.home_spin {
+                    *s *= (-dt * 1.9).exp();
+                }
+                active = !self.reduced_motion || self.home_spin.iter().any(|s| s.abs() > 0.01);
+            }
+            Mode::Globe => {
+                if let Some(d) = self.drum.as_mut() {
+                    d.advance(dt);
+                    active |= !d.is_calm();
+                }
+            }
+            Mode::Rail => {
+                if self.rolling && !self.reduced_motion {
+                    let half_turns = |a: f32| ((a + FRAC_PI_2) / PI).floor();
+                    let before = half_turns(self.rail_angle);
+                    self.rail_angle += dt * 15.0;
+                    // Troca o número quando os dois discos estão de perfil.
+                    if half_turns(self.rail_angle) != before {
+                        self.rail_tile = (js_sys::Math::random() * 75.0) as u8 + 1;
+                    }
+                    active = true;
+                }
+            }
+            Mode::Winner => active |= !self.reduced_motion,
+        }
+        active
+    }
+
+    /// Câmera que enquadra `half_w` x `half_h` em torno de `target`, qualquer que seja o formato.
+    fn camera(&self, aspect: f32, target: V3, tilt: f32, half_w: f32, half_h: f32) -> (math::Mat4, V3) {
+        // Em telas largas, estreita a lente para as esferas das pontas não virarem ovos.
+        let fov = 0.46f32.min(2.0 * (0.22 / aspect).atan());
+        let dist = half_h.max(half_w / aspect) / (fov * 0.5).tan();
+        let dir = rot_y(-self.yaw)
+            .mul(rot_x(-(tilt + self.pitch)))
+            .rotate(v3(0.0, 0.0, 1.0));
+        let eye = target + dir * dist;
+        let vp = mat_mul(
+            &perspective(fov, aspect, (dist - 5.0).max(0.1), dist + 8.0),
+            &look_at(eye, target),
+        );
+        (vp, eye)
+    }
+
+    fn compose(&self, aspect: f32) -> Frame {
+        let mut frame = match self.mode {
+            Mode::Home => self.compose_home(aspect),
+            Mode::Globe => self.compose_globe(aspect),
+            Mode::Rail => self.compose_rail(aspect),
+            Mode::Winner => self.compose_winner(aspect),
+        };
+        frame.shadows &= self.quality > 0;
+        frame
+    }
+
+    fn compose_home(&self, aspect: f32) -> Frame {
+        let (view_proj, eye) = self.camera(aspect, v3(0.0, 0.5, 0.0), 0.16, 2.95, 0.82);
+        let t = if self.reduced_motion { 10.0 } else { self.mode_time };
+        let mut balls = Vec::with_capacity(5);
+        for (i, letter) in ['B', 'I', 'N', 'G', 'O'].into_iter().enumerate() {
+            // Cai, quica duas vezes e passa a flutuar de leve.
+            let local = (t - i as f32 * 0.11).max(0.0);
+            let drop = if local < 0.45 {
+                2.6 * (1.0 - (local / 0.45).powi(2))
+            } else if local < 0.8 {
+                let u = (local - 0.45) / 0.35;
+                0.42 * 4.0 * u * (1.0 - u)
+            } else {
+                0.0
+            };
+            let idle = if self.reduced_motion { 0.0 } else { smoothstep(0.8, 1.8, local) };
+            let phase = t * 1.5 + i as f32 * 0.8;
+            let pos = v3(
+                (i as f32 - 2.0) * 1.14,
+                0.5 + drop + idle * 0.07 * (1.0 + phase.sin()),
+                0.0,
+            );
+            let sway = idle * 0.32 * (phase * 0.6).sin() + self.home_spin[i];
+            let rot = rot_y(sway).mul(Quat::facing(eye - pos)).mul(rot_z(drop * 1.6));
+            let [r, g, b] = letter_color(letter);
+            balls.push(Instance {
+                model: trs(pos, rot, uniform(0.5)),
+                color: [r, g, b, 0.0],
+                extra: [(TILE_LETTERS + i as u32) as f32, 1.0, 0.04, 0.0],
+            });
+        }
+        Frame {
+            view_proj,
+            eye,
+            batches: vec![Batch { mesh: SPHERE, instances: balls }],
+            glass: None,
+            ground: Some(part(V3::ZERO, Quat::IDENTITY, v3(4.6, 1.0, 1.8), [0.0; 4], 1.0)),
+            shadow_center: v3(0.0, 0.5, 0.0),
+            shadow_half: 3.2,
+            shadows: true,
+        }
+    }
+
+    fn compose_rail(&self, aspect: f32) -> Frame {
+        let (view_proj, eye) = self.camera(aspect, V3::ZERO, 0.0, 1.06, 1.06);
+        let facing = Quat::facing(eye);
+        let (num, rot) = match (&self.reveal, self.rolling, self.drawn.last()) {
+            (Some(r), _, _) => {
+                let k = ease_out(r.t);
+                let extra = rot_x((1.0 - k) * TAU);
+                (Some(r.num), extra.mul(r.rot.nlerp(facing, k)))
+            }
+            (None, true, _) => (Some(self.rail_tile), rot_x(self.rail_angle)),
+            (None, false, last) => (last.copied(), facing),
+        };
+        let ball = match num.filter(|n| *n <= 75) {
+            Some(n) => ball_instance(n, V3::ZERO, rot, 1.0, 1.0),
+            None => {
+                let [r, g, b] = letter_color('?');
+                Instance {
+                    model: trs(V3::ZERO, rot, uniform(1.0)),
+                    color: [r, g, b, 0.0],
+                    extra: [TILE_UNKNOWN as f32, 1.0, 0.1, 0.0],
+                }
+            }
+        };
+        Frame {
+            view_proj,
+            eye,
+            batches: vec![Batch { mesh: SPHERE, instances: vec![ball] }],
+            glass: None,
+            ground: None,
+            shadow_center: V3::ZERO,
+            shadow_half: 1.5,
+            shadows: false,
+        }
+    }
+
+    fn compose_globe(&self, aspect: f32) -> Frame {
+        let (view_proj, eye) = self.camera(aspect, v3(0.0, 1.0, 0.25), 0.2, 1.9, 1.62);
+        let mut balls = Vec::with_capacity(80);
+        let (angle, mut wires) = (self.drum.as_ref().map_or(0.0, |d| d.angle), Vec::new());
+
+        if let Some(d) = &self.drum {
+            for b in &d.balls {
+                let ao = 1.0 - (b.crowd * 0.075).min(0.5);
+                balls.push(ball_instance(b.num, b.pos + DRUM_CENTER, b.rot, BALL_R, ao));
+            }
+        }
+
+        // Bandeja: durante a revelação todo mundo anda uma casa para a direita.
+        let shift = self.reveal.as_ref().map_or(1.0, |r| ease_out(r.t / 0.5));
+        for (i, &num) in self.drawn.iter().rev().take(HISTORY + 2).enumerate() {
+            if i == 0 && self.reveal.is_some() {
+                continue;
+            }
+            let (p1, r1) = tray_slot(i);
+            let (p0, r0) = tray_slot(i.saturating_sub(1));
+            let (pos, radius, k) = if self.reveal.is_some() {
+                (p0.lerp(p1, shift), r0 + (r1 - r0) * shift, shift)
+            } else {
+                (p1, r1, 1.0)
+            };
+            // A que passa do fim da calha encolhe até sumir.
+            let radius = if i > HISTORY { radius * (1.0 - k) } else { radius };
+            if radius < 0.01 {
+                continue;
+            }
+            let roll = rot_z((1.0 - k) * (p1.x - p0.x) / SLOT_R);
+            let rot = roll.mul(Quat::facing(eye - pos));
+            balls.push(ball_instance(num, pos, rot, radius, 1.0));
+        }
+        if let Some(r) = &self.reveal {
+            balls.push(self.revealed_ball(r, eye));
+        }
+
+        // Gaiola: meridianos passando pelo eixo e paralelos em volta dele.
+        let spin = rot_x(angle);
+        for k in 0..6 {
+            let rot = spin.mul(rot_x(k as f32 * PI / 6.0)).mul(rot_y(FRAC_PI_2));
+            wires.push(part(DRUM_CENTER, rot, uniform(1.025), BRASS, 0.25));
+        }
+        for x in [-0.55f32, 0.0, 0.55] {
+            let r = (1.0 - x * x).sqrt() * 1.025;
+            wires.push(part(
+                DRUM_CENTER + v3(x, 0.0, 0.0),
+                Quat::IDENTITY,
+                v3(r, r, r),
+                BRASS,
+                0.25,
+            ));
+        }
+
+        let axle = rot_z(FRAC_PI_2);
+        let crank_arm = spin.rotate(v3(0.0, -0.34, 0.0));
+        let crank = v3(1.5, DRUM_CENTER.y, 0.0);
+        let rods = vec![
+            part(v3(-1.15, DRUM_CENTER.y, 0.0), axle, v3(0.045, 0.34, 0.045), BRASS, 0.2),
+            part(v3(1.25, DRUM_CENTER.y, 0.0), axle, v3(0.045, 0.56, 0.045), BRASS, 0.2),
+            part(v3(-1.03, DRUM_CENTER.y, 0.0), axle, v3(0.14, 0.05, 0.14), BRASS, 0.2),
+            part(v3(1.03, DRUM_CENTER.y, 0.0), axle, v3(0.14, 0.05, 0.14), BRASS, 0.2),
+            part(crank + crank_arm * 0.5, spin, v3(0.035, 0.38, 0.035), BRASS, 0.2),
+            part(crank + crank_arm + v3(0.08, 0.0, 0.0), axle, v3(0.065, 0.2, 0.065), WOOD, 0.3),
+        ];
+
+        let ramp = rot_y(FRAC_PI_2).mul(rot_z(0.26));
+        Frame {
+            view_proj,
+            eye,
+            batches: vec![
+                Batch { mesh: SPHERE, instances: balls },
+                Batch { mesh: WIRE, instances: wires },
+                Batch { mesh: ROD, instances: rods },
+                Batch {
+                    mesh: POST,
+                    instances: [-1.24, 1.24]
+                        .map(|x| {
+                            part(v3(x, 0.0, 0.0), Quat::IDENTITY, v3(1.0, DRUM_CENTER.y, 1.0), BRASS, 0.2)
+                        })
+                        .to_vec(),
+                },
+                Batch {
+                    mesh: DISC,
+                    instances: vec![
+                        part(v3(0.0, -0.16, 0.5), Quat::IDENTITY, v3(1.68, 0.16, 1.28), WOOD, 0.25),
+                        part(v3(0.0, -0.175, 0.5), Quat::IDENTITY, v3(1.71, 0.05, 1.31), BRASS, 0.3),
+                    ],
+                },
+                Batch {
+                    mesh: FUNNEL,
+                    instances: vec![part(v3(0.0, 0.14, 0.0), Quat::IDENTITY, v3(1.0, 0.34, 1.0), BRASS, 0.2)],
+                },
+                Batch {
+                    mesh: TROUGH,
+                    instances: vec![
+                        part(v3(0.48, 0.255, 1.25), Quat::IDENTITY, v3(1.92, 0.22, 0.22), BRASS, 0.3),
+                        part(v3(0.0, 0.3, 0.5), ramp, v3(0.86, 0.2, 0.2), BRASS, 0.3),
+                    ],
+                },
+                Batch {
+                    mesh: CUP,
+                    instances: vec![part(v3(-1.0, 0.0, 1.25), Quat::IDENTITY, uniform(1.0), BRASS, 0.2)],
+                },
+            ],
+            glass: Some(part(DRUM_CENTER, Quat::IDENTITY, uniform(1.0), [1.0; 4], 0.0)),
+            ground: Some(part(v3(0.0, -0.18, 0.5), Quat::IDENTITY, v3(2.6, 1.0, 2.2), [0.0; 4], 1.0)),
+            shadow_center: v3(0.25, 0.7, 0.3),
+            shadow_half: 2.9,
+            shadows: true,
+        }
+    }
+
+    /// Da boca do globo, desce a rampa, salta por cima da calha e assenta no copo.
+    fn revealed_ball(&self, r: &Reveal, eye: V3) -> Instance {
+        let (rest, hero_r) = tray_slot(0);
+        let path = [
+            r.from,
+            v3(0.0, 0.5, 0.0),
+            v3(0.0, 0.36, 0.45),
+            v3(-0.12, 0.62, 1.05),
+            v3(-0.66, 0.92, 1.3),
+            rest,
+        ];
+        let t = r.t.clamp(0.0, 1.0);
+        let f = t * (path.len() - 1) as f32;
+        let i = (f as usize).min(path.len() - 2);
+        let u = f - i as f32;
+        let at = |k: i32| path[k.clamp(0, path.len() as i32 - 1) as usize];
+        let (a, b, c, d) = (at(i as i32 - 1), at(i as i32), at(i as i32 + 1), at(i as i32 + 2));
+        // Catmull-Rom
+        let pos = (b * 2.0
+            + (c - a) * u
+            + (a * 2.0 - b * 5.0 + c * 4.0 - d) * (u * u)
+            + (b * 3.0 - a - c * 3.0 + d) * (u * u * u))
+            * 0.5;
+        let radius = BALL_R + (hero_r - BALL_R) * smoothstep(0.3, 0.92, t);
+        let k = smoothstep(0.35, 1.0, t);
+        let tumble = rot_z((1.0 - ease_out(t)) * 9.0).mul(rot_x((1.0 - t) * 5.0 * (1.0 - k)));
+        let rot = tumble.mul(r.rot.nlerp(Quat::facing(eye - pos), k));
+        ball_instance(r.num, pos, rot, radius, 1.0)
+    }
+
+    fn compose_winner(&self, aspect: f32) -> Frame {
+        let (view_proj, eye) = self.camera(aspect, v3(0.0, 0.98, 0.0), 0.2, 2.1, 1.32);
+        let n = self.winning.len().max(1) as f32;
+        let t = self.mode_time;
+        let rise = if self.reduced_motion { 1.0 } else { ease_out(t / 0.9) };
+        let balls = self
+            .winning
+            .iter()
+            .enumerate()
+            .map(|(i, &num)| {
+                let a = i as f32 / n * TAU + t * if self.reduced_motion { 0.0 } else { 0.25 };
+                let orbit = 1.5 * rise;
+                let pos = v3(
+                    a.sin() * orbit,
+                    0.85 + 0.16 * (a * 2.0 + t).sin(),
+                    a.cos() * orbit,
+                );
+                ball_instance(num, pos, Quat::facing(eye - pos), 0.27 * rise, 1.0)
+            })
+            .collect();
+        let handle = |side: f32| {
+            let rot = rot_y(FRAC_PI_2 * side).mul(rot_x(-0.25));
+            part(v3(side * 0.6, 1.52, 0.0), rot, uniform(0.27), GOLD, 0.12)
+        };
+        Frame {
+            view_proj,
+            eye,
+            batches: vec![
+                Batch { mesh: SPHERE, instances: balls },
+                Batch {
+                    mesh: TROPHY,
+                    instances: vec![part(V3::ZERO, Quat::IDENTITY, uniform(1.0), GOLD, 0.1)],
+                },
+                Batch { mesh: HANDLE, instances: vec![handle(1.0), handle(-1.0)] },
+                Batch {
+                    mesh: DISC,
+                    instances: vec![
+                        part(V3::ZERO, Quat::IDENTITY, v3(0.56, 0.16, 0.56), WOOD, 0.25),
+                        part(v3(0.0, 0.16, 0.0), Quat::IDENTITY, v3(0.46, 0.13, 0.46), WOOD, 0.25),
+                    ],
+                },
+            ],
+            glass: None,
+            ground: Some(part(V3::ZERO, Quat::IDENTITY, v3(3.0, 1.0, 3.0), [0.0; 4], 1.0)),
+            shadow_center: v3(0.0, 0.9, 0.0),
+            shadow_half: 2.3,
+            shadows: true,
+        }
+    }
+
+    fn frame(&mut self, ts: f64) -> bool {
+        if !self.canvas.is_connected() || self.renderer.is_none() {
+            self.last_ts = 0.0;
+            return false;
+        }
+        let raw_dt = if self.last_ts > 0.0 { (ts - self.last_ts) as f32 / 1000.0 } else { 1.0 / 60.0 };
+        self.last_ts = ts;
+        self.adapt_quality(raw_dt);
+        let active = self.update(raw_dt.clamp(0.001, 0.05));
+
+        let (css_w, css_h) = (self.canvas.client_width(), self.canvas.client_height());
+        if css_w < 2 || css_h < 2 {
+            return active;
+        }
+        let dpr = web_sys::window().map_or(1.0, |w| w.device_pixel_ratio());
+        let scale = dpr.min(if self.quality == 2 { 2.0 } else { 1.0 });
+        let (w, h) = ((css_w as f64 * scale) as u32, (css_h as f64 * scale) as u32);
+        if self.canvas.width() != w || self.canvas.height() != h {
+            self.canvas.set_width(w);
+            self.canvas.set_height(h);
+        }
+        let frame = self.compose(w as f32 / h as f32);
+        if let Some(r) = &self.renderer {
+            r.render(&frame, w as i32, h as i32, SPHERE, GROUND);
+        }
+        if !active {
+            self.last_ts = 0.0;
+        }
+        active
+    }
+
+    /// Aparelho que não segura ~28 quadros por segundo perde primeiro resolução, depois sombras.
+    fn adapt_quality(&mut self, dt: f32) {
+        // Lacunas longas são aba de fundo ou o navegador ocupado, não a GPU.
+        if dt > 0.25 {
+            return;
+        }
+        self.slow_frames = if dt > 0.036 {
+            self.slow_frames + 1.0
+        } else {
+            (self.slow_frames - 0.5).max(0.0)
+        };
+        if self.slow_frames > 24.0 && self.quality > 0 {
+            self.quality -= 1;
+            self.slow_frames = 0.0;
+        }
+    }
+
+    fn pointer_down(&mut self, x: f32, y: f32) {
+        if self.mode == Mode::Home {
+            let w = self.canvas.client_width().max(1) as f32;
+            let aspect = w / self.canvas.client_height().max(1) as f32;
+            let half = 2.95f32.max(0.82 * aspect);
+            let i = ((x / w * 2.0 - 1.0) * half / 1.14 + 2.0).round();
+            if (0.0..5.0).contains(&i) {
+                self.home_spin[i as usize] += TAU * 2.0;
+            }
+        } else if self.mode != Mode::Rail {
+            self.dragging = Some((x, y));
+        }
+    }
+
+    fn pointer_move(&mut self, x: f32, y: f32) {
+        if let Some((px, py)) = self.dragging {
+            self.yaw += (x - px) * 0.011;
+            self.pitch = (self.pitch + (y - py) * 0.006).clamp(-0.25, 0.75);
+            self.dragging = Some((x, y));
+        }
+    }
+}
+
+fn with_scene<R>(f: impl FnOnce(&mut Scene) -> R) -> Option<R> {
+    SCENE.with(|s| s.try_borrow_mut().ok()?.as_mut().map(f))
+}
+
+/// Cria a cena na primeira chamada. `false` quando o aparelho não tem WebGL2
+/// ou enquanto o contexto estiver perdido.
+pub fn available() -> bool {
+    if !TRIED.replace(true) {
+        let scene = Scene::new();
+        if let Some(s) = &scene {
+            install_listeners(&s.canvas);
+        }
+        SCENE.with(|cell| *cell.borrow_mut() = scene);
+    }
+    with_scene(|s| s.renderer.is_some()).unwrap_or(false)
+}
+
+pub fn slot_html(mode: Mode) -> String {
+    let cls = match mode {
+        Mode::Home => "scene-home",
+        Mode::Globe => "scene-globe",
+        Mode::Rail => "scene-rail",
+        Mode::Winner => "scene-winner",
+    };
+    format!(r#"<div id="scene-slot" class="scene-slot {cls}"></div>"#)
+}
+
+/// Recoloca o canvas na tela recém-renderizada e atualiza a cena com o estado do jogo.
+pub fn attach(input: SceneInput) {
+    let Some(slot) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.get_element_by_id("scene-slot"))
+    else {
+        return;
+    };
+    with_scene(|s| {
+        let _ = slot.append_child(&s.canvas);
+        s.apply(input);
+    });
+    request_frame();
+}
+
+fn request_frame() {
+    if FRAME_PENDING.replace(true) {
+        return;
+    }
+    FRAME_CB.with(|cell| {
+        let mut cb = cell.borrow_mut();
+        let cb = cb.get_or_insert_with(|| {
+            Closure::wrap(Box::new(|ts: f64| {
+                FRAME_PENDING.set(false);
+                if with_scene(|s| s.frame(ts)).unwrap_or(false) {
+                    request_frame();
+                }
+            }) as Box<dyn FnMut(f64)>)
+        });
+        if let Some(w) = web_sys::window() {
+            let _ = w.request_animation_frame(cb.as_ref().unchecked_ref());
+        }
+    });
+}
+
+/// O canvas é o mesmo durante toda a vida da página, então estes ouvintes nunca são removidos.
+fn install_listeners(canvas: &HtmlCanvasElement) {
+    let on = |name: &str, f: Box<dyn FnMut(web_sys::Event)>| {
+        let cb = Closure::wrap(f);
+        let _ = canvas.add_event_listener_with_callback(name, cb.as_ref().unchecked_ref());
+        cb.forget();
+    };
+    let local = |e: &PointerEvent| (e.offset_x() as f32, e.offset_y() as f32);
+
+    let target = canvas.clone();
+    on("pointerdown", Box::new(move |e| {
+        let Ok(e) = e.dyn_into::<PointerEvent>() else { return };
+        let (x, y) = local(&e);
+        let _ = target.set_pointer_capture(e.pointer_id());
+        with_scene(|s| s.pointer_down(x, y));
+        request_frame();
+    }));
+    on("pointermove", Box::new(move |e| {
+        let Ok(e) = e.dyn_into::<PointerEvent>() else { return };
+        let (x, y) = local(&e);
+        with_scene(|s| s.pointer_move(x, y));
+    }));
+    for name in ["pointerup", "pointercancel"] {
+        on(name, Box::new(|_| {
+            with_scene(|s| s.dragging = None);
+            request_frame();
+        }));
+    }
+
+    // Celulares descartam o contexto WebGL de abas em segundo plano.
+    on("webglcontextlost", Box::new(|e| {
+        e.prevent_default();
+        with_scene(|s| s.renderer = None);
+        crate::app::render_now();
+    }));
+    let target = canvas.clone();
+    on("webglcontextrestored", Box::new(move |_| {
+        let renderer = Renderer::new(&target, &build_meshes()).ok();
+        with_scene(|s| s.renderer = renderer);
+        crate::app::render_now();
+    }));
+
+    // Os números são pintados com a fonte do sistema até a fonte da página chegar.
+    if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+        if let Ok(ready) = doc.fonts().ready() {
+            let repaint = Closure::once_into_js(move |_: JsValue| {
+                with_scene(|s| s.renderer.as_ref().map(|r| r.paint_atlas()));
+                request_frame();
+            });
+            let then = js_sys::Reflect::get(&ready, &JsValue::from_str("then"))
+                .ok()
+                .and_then(|f| f.dyn_into::<js_sys::Function>().ok());
+            if let Some(then) = then {
+                let _ = then.call1(&ready, &repaint);
+            }
+        }
+    }
+}

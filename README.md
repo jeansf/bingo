@@ -7,8 +7,25 @@ Jogo de Bingo multiplayer P2P em tempo real rodando diretamente no navegador com
 - **Salas em tempo real via PeerJS**: crie uma sala com código curto ou link direto (`?sala=CODIGO`) sem precisar de servidor próprio.
 - **Dono da Sala (Apresentador) + Jogador**: o dono da sala sorteia os números (manual ou automático a cada 5s / 8s) e também pode pegar uma cartela para jogar junto.
 - **Notificações instantâneas**: ao sortear um número, todos os jogadores recebem banner animado, aviso sonoro sintetizado em Web Audio API (com destaque se o número está na cartela) e opção de notificação do navegador.
+- **Cena 3D em WebGL2, sem bibliotecas**: globo de sorteio com física das 75 bolas, bola sorteada que desce a rampa até a bandeja, bola 3D na aba Cartela, troféu na vitória e fichas que caem na cartela. Arraste para girar a câmera.
 - **Marcação manual validada**: o jogador clica para carimbar sua cartela; o motor em WebAssembly impede marcar números que ainda não foram sorteados e valida o Bingo (Linha/Coluna/Diagonal ou Cartela Cheia).
-- **100% WebAssembly**: lógica do jogo, geração de cartelas, protocolo P2P, áudio, confetes em canvas e interface DOM rodam no módulo `.wasm`.
+- **Convite fácil**: QR code gerado localmente, link direto e compartilhamento nativo do celular.
+- **100% WebAssembly**: lógica do jogo, geração de cartelas, protocolo P2P, áudio, física, renderização 3D e interface DOM rodam no módulo `.wasm`.
+
+## Conectividade
+
+- **Relógio de rede único** (`src/link.rs`): uma tentativa por vez, espera exponencial com jitter, sem limite de tentativas.
+- **Heartbeat**: ping a cada 4s. Canal mudo por 12s é descartado e refeito; a latência aparece no indicador de sinal e na lista de jogadores.
+- **STUN + TURN**: conexão direta quando possível, com retransmissão para redes móveis (CGNAT) e corporativas.
+- **Identidade estável** (`src/roster.rs`): nomes repetidos convivem ("Ana", "Ana (2)") e quem volta recupera o próprio lugar.
+- **A partida sobrevive à queda da sinalização**: quem já está na sala continua jogando pelos canais P2P abertos.
+- **Tela acesa** durante a sala (Wake Lock), porque o celular bloqueado congela a aba e derruba a conexão.
+
+Os retransmissores TURN padrão são os públicos do PeerJS, sem garantia de disponibilidade. Para usar os seus, ou um PeerServer próprio, defina `window.BINGO_NET` em `index.html` (há um exemplo comentado).
+
+## 3D e compatibilidade
+
+O renderizador fica em `src/scene/`. Sem WebGL2, a interface usa o globo em CSS. A cena só redesenha quando algo se move, reduz a qualidade em aparelhos lentos e respeita `prefers-reduced-motion`.
 
 ## Desenvolvimento local
 
@@ -19,3 +36,5 @@ python3 -m http.server 8080 --directory docs
 ```
 
 Acesse `http://localhost:8080`.
+
+O site publicado é a pasta `docs/`: rode `./build-pages.sh` e inclua o resultado no commit. Testes: `cargo test`.

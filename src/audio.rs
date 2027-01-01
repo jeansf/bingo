@@ -268,8 +268,15 @@ pub fn launch_confetti() {
             let _ = ctx.save();
             let _ = ctx.translate(p.x, p.y);
             let _ = ctx.rotate(p.angle);
+            // Papel girando em 3D: achata conforme vira e escurece no verso.
+            let flip = (p.angle * 3.0 + p.size).cos();
+            let _ = ctx.scale(1.0, flip.abs().max(0.08));
             ctx.set_fill_style_str(p.color);
             ctx.fill_rect(-p.size * 0.5, -p.size * 0.3, p.size, p.size * 0.6);
+            if flip < 0.0 {
+                ctx.set_fill_style_str("rgba(0,0,0,0.22)");
+                ctx.fill_rect(-p.size * 0.5, -p.size * 0.3, p.size, p.size * 0.6);
+            }
             let _ = ctx.restore();
         }
 

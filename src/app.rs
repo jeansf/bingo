@@ -9,8 +9,22 @@ use crate::audio;
 use crate::bingo::{
     draw_next_number, generate_room_code, letter_for, BingoCard, BingoMode, GamePhase,
 };
+use crate::link::{Link, LinkAction, FREEZE_GAP_MS};
 use crate::peer::{connection_peer_id, room_code_to_peer_id, PeerBridge};
-use crate::protocol::{ClientToHost, HostToClient, PlayerSummary, PublicRoomState, WinnerInfo};
+use crate::platform;
+use crate::protocol::{
+    ClientToHost, HostToClient, PlayerSummary, PublicRoomState, WinnerInfo, PROTOCOL_VERSION,
+};
+use crate::roster::{resolve_join, RosterEntry};
+
+/// Teto da espera entre tentativas de reconexão.
+const PLAYER_BACKOFF_CAP_MS: f64 = 12_000.0;
+const HOST_BACKOFF_CAP_MS: f64 = 6_000.0;
+/// Quanto tentar criar/entrar antes de devolver um erro na tela inicial.
+const FIRST_CONNECT_DEADLINE_MS: f64 = 25_000.0;
+/// Silêncio até o dono mostrar o jogador como offline, e até descartar o canal.
+const PLAYER_OFFLINE_MS: f64 = 14_000.0;
+const PLAYER_DROP_MS: f64 = 90_000.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AppView {
@@ -56,6 +70,11 @@ pub struct HostPlayerRecord {
     pub marked_count: u8,
     pub remaining_to_win: usize,
     pub connected: bool,
+    pub client_id: String,
+    pub ping_ms: Option<u32>,
+    pub last_seen_ms: f64,
+    /// Só quem já mandou um Ping pode ser dado como offline por silêncio.
+    pub heartbeat: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -98,6 +117,8 @@ pub struct SavedPlayerSession {
     pub my_card: Option<BingoCard>,
     pub auto_rejoin: bool,
     pub saved_at_ms: f64,
+    #[serde(default)]
+    pub client_id: String,
 }
 
 pub struct App {
@@ -130,16 +151,22 @@ pub struct App {
 
     // Resilience & reconnect state
     pub resumable_host: Option<SavedHostSession>,
-    pub is_resuming_host: bool,
-    pub host_retry_gen: u64,
-    pub host_retry_count: u8,
-    pub player_reconnect_gen: u64,
-    pub join_retry_gen: u64,
-    pub join_retry_count: u8,
+    pub client_id: String,
+    pub link: Link,
+    /// Invalida o relógio de rede de salas anteriores.
+    pub net_gen: u64,
+    pub net_last_tick_ms: f64,
+    pub first_connect_deadline_ms: f64,
+    pub room_not_found_count: u8,
+    pub announce_resume: bool,
+    pub sync_queued: bool,
+    /// BINGO! gritado sem conexão; é reenviado assim que o canal voltar.
+    pub pending_claim: bool,
+    pub replaced: bool,
+    pub host_left: bool,
 
     // UI & UX state
     pub connecting: bool,
-    pub connected_to_host: bool,
     pub home_error: Option<String>,
     pub muted: bool,
     pub auto_draw_secs: u32, // 0 = manual, 5 or 8 = auto
@@ -149,6 +176,8 @@ pub struct App {
     pub unseen_card_hit: bool,
     pub last_draw_alert: Option<DrawAlert>,
     pub invalid_cell_idx: Option<usize>,
+    /// Casa recém-marcada, consumida pelo próximo render para soltar a ficha só uma vez.
+    pub fresh_mark: std::cell::Cell<Option<usize>>,
     pub notif_prompt_dismissed: bool,
     pub notif_request_in_flight: bool,
     pub toasts: Vec<ToastMessage>,
@@ -191,6 +220,8 @@ pub fn init_app() -> Rc<RefCell<App>> {
         None
     };
 
+    let client_id = platform::client_id(auto_player.as_ref().map(|p| p.client_id.clone()));
+
     let app = Rc::new(RefCell::new(App {
         view: AppView::Home,
         home_tab: initial_home_tab,
@@ -214,14 +245,18 @@ pub fn init_app() -> Rc<RefCell<App>> {
         host_players: HashMap::new(),
         my_card: None,
         resumable_host: saved_host,
-        is_resuming_host: false,
-        host_retry_gen: 0,
-        host_retry_count: 0,
-        player_reconnect_gen: 0,
-        join_retry_gen: 0,
-        join_retry_count: 0,
+        client_id,
+        link: Link::default(),
+        net_gen: 0,
+        net_last_tick_ms: 0.0,
+        first_connect_deadline_ms: 0.0,
+        room_not_found_count: 0,
+        announce_resume: false,
+        sync_queued: false,
+        pending_claim: false,
+        replaced: false,
+        host_left: false,
         connecting: false,
-        connected_to_host: false,
         home_error: None,
         muted: false,
         auto_draw_secs: 0,
@@ -231,6 +266,7 @@ pub fn init_app() -> Rc<RefCell<App>> {
         unseen_card_hit: false,
         last_draw_alert: None,
         invalid_cell_idx: None,
+        fresh_mark: std::cell::Cell::new(None),
         notif_prompt_dismissed: false,
         notif_request_in_flight: false,
         toasts: Vec::new(),
@@ -289,15 +325,20 @@ fn install_lifecycle_listeners() {
         cb.forget();
     }
 
-    for unload_evt in ["beforeunload", "pagehide"] {
-        let cb = Closure::wrap(Box::new(move || {
-            with_app(|app| {
-                app.peer.destroy();
-            });
-        }) as Box<dyn FnMut()>);
-        let _ = window.add_event_listener_with_callback(unload_evt, cb.as_ref().unchecked_ref());
-        cb.forget();
-    }
+    let offline_cb = Closure::wrap(Box::new(render_now) as Box<dyn FnMut()>);
+    let _ = window.add_event_listener_with_callback("offline", offline_cb.as_ref().unchecked_ref());
+    offline_cb.forget();
+
+    // Só `pagehide`: `beforeunload` também dispara em navegações canceladas e derrubava a sala.
+    // Se a página voltar do bfcache, `pageshow` refaz a conexão.
+    let hide_cb = Closure::wrap(Box::new(move || {
+        with_app(|app| {
+            app.peer.destroy();
+            app.link.dropped(js_sys::Date::now());
+        });
+    }) as Box<dyn FnMut()>);
+    let _ = window.add_event_listener_with_callback("pagehide", hide_cb.as_ref().unchecked_ref());
+    hide_cb.forget();
 
     let hash_cb = Closure::wrap(Box::new(move || {
         if let Some(code) = load_room_from_url() {
@@ -326,7 +367,12 @@ where
     F: FnOnce(&mut App) -> R,
 {
     let rc = APP.with(|cell| cell.borrow().clone())?;
-    let mut borrow = rc.borrow_mut();
+    // O PeerJS pode emitir eventos de forma síncrona enquanto o App já está emprestado.
+    // Perder um evento desses é recuperável pelo relógio de rede; um panic não é.
+    let Ok(mut borrow) = rc.try_borrow_mut() else {
+        web_sys::console::warn_1(&JsValue::from_str("Evento reentrante ignorado"));
+        return None;
+    };
     Some(f(&mut borrow))
 }
 
@@ -552,9 +598,6 @@ impl App {
         self.maybe_prompt_notifications_on_enter();
         self.home_error = None;
         self.connecting = true;
-        self.is_resuming_host = false;
-        self.host_retry_count = 0;
-        self.host_retry_gen += 1;
         self.role = Role::Host;
         self.room_tab = RoomTab::Draw;
 
@@ -581,7 +624,7 @@ impl App {
         }
 
         render_now();
-        self.start_host_peer(false);
+        self.start_networking(false);
     }
 
     pub fn resume_host_room(&mut self) {
@@ -590,9 +633,6 @@ impl App {
         };
         self.home_error = None;
         self.connecting = true;
-        self.is_resuming_host = true;
-        self.host_retry_count = 0;
-        self.host_retry_gen += 1;
         self.role = Role::Host;
         self.room_tab = RoomTab::Draw;
 
@@ -625,14 +665,17 @@ impl App {
                         marked_count: p.marked_count,
                         remaining_to_win: p.remaining_to_win,
                         connected: false,
+                        client_id: String::new(),
+                        ping_ms: None,
+                        last_seen_ms: 0.0,
+                        heartbeat: false,
                     },
                 );
             }
         }
         self.view = AppView::Room;
-        self.connected_to_host = false;
         render_now();
-        self.start_host_peer(true);
+        self.start_networking(true);
     }
 
     pub fn discard_resumable_host(&mut self) {
@@ -641,194 +684,282 @@ impl App {
         render_now();
     }
 
-    fn on_foreground_or_online(&mut self) {
-        if self.role == Role::Host && self.view == AppView::Room {
-            self.ensure_host_signaling();
-        } else if self.role == Role::Player && self.view == AppView::Room && !self.connected_to_host
-        {
-            self.manual_reconnect();
-        }
+    pub fn is_connected(&self) -> bool {
+        self.link.is_online()
     }
 
-    fn ensure_host_signaling(&mut self) {
-        if self.role != Role::Host || self.view != AppView::Room {
+    /// Liga o relógio de rede da sala atual. Todas as conexões e reconexões partem dele.
+    fn start_networking(&mut self, resuming: bool) {
+        let now = js_sys::Date::now();
+        self.peer.destroy();
+        self.link.reset();
+        self.net_gen += 1;
+        self.net_last_tick_ms = now;
+        self.first_connect_deadline_ms = now + FIRST_CONNECT_DEADLINE_MS;
+        self.room_not_found_count = 0;
+        self.announce_resume = resuming;
+        self.pending_claim = false;
+        self.replaced = false;
+        self.host_left = false;
+        platform::keep_screen_awake();
+        schedule_net_tick(self.net_gen, 0);
+    }
+
+    fn on_foreground_or_online(&mut self) {
+        if self.role == Role::None {
             return;
         }
-        if !self.peer.is_active() {
-            self.host_retry_gen += 1;
-            self.is_resuming_host = true;
-            self.start_host_peer(true);
-        } else if self.peer.is_disconnected() {
-            self.connected_to_host = false;
-            self.peer.reconnect_if_disconnected();
-            render_now();
+        platform::keep_screen_awake();
+        if self.replaced {
+            return;
+        }
+        self.link.hurry(js_sys::Date::now());
+        self.net_tick();
+    }
+
+    /// Um passo do relógio de rede (1x por segundo enquanto houver sala).
+    fn net_tick(&mut self) {
+        if self.replaced {
+            return;
+        }
+        let now = js_sys::Date::now();
+        let rand = js_sys::Math::random();
+        match self.role {
+            Role::None => return,
+            Role::Host => {
+                if self.link.is_online() && self.peer.is_disconnected() {
+                    self.link.dropped(now);
+                    render_now();
+                }
+                if let LinkAction::Connect { .. } = self.link.tick(now, HOST_BACKOFF_CAP_MS, rand) {
+                    self.open_host_signaling();
+                }
+                self.sweep_silent_players(now);
+            }
+            Role::Player => match self.link.tick(now, PLAYER_BACKOFF_CAP_MS, rand) {
+                LinkAction::Connect { fresh } => self.connect_as_player(fresh),
+                LinkAction::Ping => {
+                    self.send_to_host(&ClientToHost::Ping {
+                        t: now,
+                        rtt_ms: self.link.rtt_ms,
+                    });
+                }
+                LinkAction::Dead => {
+                    self.peer.remove_connection("host");
+                    self.on_host_channel_lost();
+                }
+                LinkAction::Wait => {}
+            },
+        }
+        self.net_last_tick_ms = now;
+
+        if self.view == AppView::Home && self.connecting && now > self.first_connect_deadline_ms {
+            let msg = if !platform::is_browser_online() {
+                "Você está sem internet. Verifique a conexão e tente novamente.".to_string()
+            } else if self.role == Role::Host {
+                "Não foi possível falar com o servidor de salas. Tente novamente em instantes."
+                    .to_string()
+            } else {
+                format!(
+                    "Não foi possível conectar à sala {}. Confira se o dono está com a sala aberta e tente novamente.",
+                    self.room_code
+                )
+            };
+            self.abort_first_connect(msg);
         }
     }
 
-    fn start_host_peer(&mut self, resuming: bool) {
-        let peer_id = room_code_to_peer_id(&self.room_code);
-        let retry_gen = self.host_retry_gen;
-        let mut opened_once = false;
+    /// Desiste de criar/entrar e volta para a tela inicial com uma explicação.
+    fn abort_first_connect(&mut self, message: String) {
+        self.net_gen += 1;
+        self.peer.destroy();
+        self.link.reset();
+        self.connecting = false;
+        self.role = Role::None;
+        self.view = AppView::Home;
+        self.home_error = Some(message);
+        platform::release_screen();
+        render_now();
+    }
 
+    fn fail_attempt(&mut self) {
+        let cap = if self.role == Role::Host {
+            HOST_BACKOFF_CAP_MS
+        } else {
+            PLAYER_BACKOFF_CAP_MS
+        };
+        self.link
+            .attempt_failed(js_sys::Date::now(), cap, js_sys::Math::random());
+    }
+
+    /// (Re)abre a sinalização do dono. Os canais já abertos com jogadores não dependem dela,
+    /// então só recriamos o Peer quando não há nenhum canal a perder.
+    fn open_host_signaling(&mut self) {
+        if self.peer.is_active() && (self.peer.is_disconnected() || self.peer.has_connections()) {
+            self.peer.reconnect_signaling();
+        } else {
+            self.start_host_peer();
+        }
+    }
+
+    fn sweep_silent_players(&mut self, now: f64) {
+        // Se fomos nós que congelamos, ninguém teve como dar sinal de vida.
+        let was_frozen = now - self.net_last_tick_ms > FREEZE_GAP_MS;
+        let mut changed = false;
+        let mut to_drop = Vec::new();
+        for (key, rec) in self.host_players.iter_mut() {
+            if rec.is_host || !rec.heartbeat {
+                continue;
+            }
+            if was_frozen {
+                rec.last_seen_ms = now;
+            }
+            let silence = now - rec.last_seen_ms;
+            if rec.connected && silence > PLAYER_OFFLINE_MS {
+                rec.connected = false;
+                changed = true;
+            }
+            if silence > PLAYER_DROP_MS {
+                rec.heartbeat = false;
+                to_drop.push(key.clone());
+            }
+        }
+        for key in to_drop {
+            self.peer.remove_connection(&key);
+        }
+        if changed {
+            self.players_changed();
+        }
+    }
+
+    /// Atualiza a lista pública e agenda um único StateSync para rajadas de mudanças
+    /// (vários jogadores marcando ao mesmo tempo gerariam N² mensagens).
+    fn players_changed(&mut self) {
+        self.rebuild_public_players();
+        self.persist_host_session(true);
+        render_now();
+        if self.sync_queued {
+            return;
+        }
+        self.sync_queued = true;
+        schedule_timeout(200, || {
+            with_app(|app| {
+                app.sync_queued = false;
+                if app.role == Role::Host {
+                    app.broadcast_state_sync();
+                }
+            });
+        });
+    }
+
+    fn start_host_peer(&mut self) {
+        let peer_id = room_code_to_peer_id(&self.room_code);
         let res = self.peer.start_peer(
             Some(&peer_id),
-            move |assigned_id| {
-                with_app(|app| {
-                    let first_open = !opened_once;
-                    opened_once = true;
-                    app.my_id = assigned_id;
-                    app.connecting = false;
-                    app.connected_to_host = true;
-                    app.is_resuming_host = false;
-                    app.host_retry_count = 0;
-                    app.view = AppView::Room;
-                    app.sync_host_self_record();
-                    app.rebuild_public_players();
-                    app.persist_host_session(true);
-                    if first_open {
-                        schedule_host_watchdog(retry_gen);
-                        if resuming {
-                            app.push_toast(
-                                "success",
-                                "Sala recuperada!",
-                                format!(
-                                    "Sala {} restaurada com {} bolas sorteadas.",
-                                    app.room_code,
-                                    app.drawn_numbers.len()
-                                ),
-                            );
-                        } else {
-                            app.push_toast(
-                                "success",
-                                "Sala criada!",
-                                format!("Compartilhe o link ou código {} com os jogadores.", app.room_code),
-                            );
-                        }
-                    }
-                });
+            |assigned_id| {
+                with_app(|app| app.on_host_signaling_open(assigned_id));
                 render_now();
             },
-            move |conn| {
-                let remote_id = connection_peer_id(&conn);
+            |conn| {
+                let key = connection_peer_id(&conn);
                 with_app(|app| {
-                    let key = remote_id.clone();
                     app.peer.attach_connection_handlers(
                         key,
                         conn,
-                        |_peer_key| {},
-                        |peer_key, raw| {
-                            handle_host_incoming_message(&peer_key, &raw);
-                        },
+                        |_| {},
+                        |peer_key, raw| handle_host_incoming_message(&peer_key, &raw),
                         |peer_key| {
                             with_app(|app| {
                                 app.peer.remove_connection(&peer_key);
                                 if let Some(rec) = app.host_players.get_mut(&peer_key) {
                                     rec.connected = false;
+                                    rec.ping_ms = None;
                                 }
-                                app.rebuild_public_players();
-                                app.broadcast_state_sync();
-                                app.persist_host_session(true);
+                                app.players_changed();
                             });
-                            render_now();
                         },
-                        |_peer_key, _err| {},
+                        |_, _| {},
                     );
                 });
             },
-            move || {
+            || {
                 with_app(|app| {
-                    if app.role == Role::Host && app.view == AppView::Room {
-                        app.connected_to_host = false;
-                        app.peer.reconnect_if_disconnected();
-                        schedule_host_signaling_reconnect(retry_gen, 0);
+                    if app.role == Role::Host {
+                        if app.link.is_online() {
+                            app.link.dropped(js_sys::Date::now());
+                        } else {
+                            app.fail_attempt();
+                        }
                     }
                 });
                 render_now();
             },
-            move |err_type, err_msg| {
-                let mut should_retry = false;
-                with_app(|app| {
-                    let in_host_room = app.role == Role::Host
-                        && (app.is_resuming_host || app.view == AppView::Room);
-                    let can_retry_id = err_type == "unavailable-id"
-                        && in_host_room
-                        && app.host_retry_count < 24;
-                    let transient_net = in_host_room
-                        && matches!(
-                            err_type.as_str(),
-                            "network" | "lost-connection" | "server-error" | "socket-error" | "disconnected"
-                        )
-                        && app.host_retry_count < 24;
-
-                    if can_retry_id || transient_net {
-                        app.host_retry_count += 1;
-                        app.connected_to_host = false;
-                        should_retry = true;
-                        if can_retry_id || !app.peer.is_active() {
-                            app.peer.destroy();
-                        }
-                    } else {
-                        app.connecting = false;
-                        app.is_resuming_host = false;
-                        if in_host_room {
-                            app.connected_to_host = false;
-                            if err_type == "unavailable-id" || !app.peer.is_active() {
-                                app.peer.destroy();
-                            }
-                            if err_type == "unavailable-id" {
-                                app.push_toast(
-                                    "error",
-                                    "Sinal da sala ocupado",
-                                    "Não foi possível retomar o sinal da sala ainda. Toque em Reconectar para tentar novamente.",
-                                );
-                            } else {
-                                app.push_toast("error", "Erro na conexão", err_msg);
-                            }
-                        } else if err_type == "unavailable-id" {
-                            app.home_error =
-                                Some("Código em uso, tente criar ou retomar novamente.".to_string());
-                            app.peer.destroy();
-                            app.view = AppView::Home;
-                            app.role = Role::None;
-                        } else if app.view == AppView::Home {
-                            app.home_error = Some(format!("Erro de rede: {}", err_msg));
-                            app.peer.destroy();
-                            app.role = Role::None;
-                        } else {
-                            app.push_toast("error", "Erro na conexão", err_msg);
-                        }
-                    }
-                });
-                if should_retry {
-                    schedule_timeout(2000, move || {
-                        with_app(|app| {
-                            if app.role == Role::Host && app.host_retry_gen == retry_gen {
-                                if app.peer.is_active() && app.peer.is_disconnected() {
-                                    app.peer.reconnect_if_disconnected();
-                                } else if !app.peer.is_active() {
-                                    app.is_resuming_host = true;
-                                    app.start_host_peer(true);
-                                }
-                            }
-                        });
-                    });
-                }
+            |err_type, err_msg| {
+                with_app(|app| app.on_host_peer_error(&err_type, err_msg));
                 render_now();
             },
         );
-
         if let Err(e) = res {
-            self.connecting = false;
-            self.is_resuming_host = false;
-            if resuming || self.view == AppView::Room {
-                self.connected_to_host = false;
-                self.push_toast("error", "Erro na conexão", e);
-            } else {
-                self.role = Role::None;
-                self.view = AppView::Home;
-                self.home_error = Some(e);
+            self.on_host_peer_error("browser-incompatible", e);
+        }
+    }
+
+    fn on_host_signaling_open(&mut self, assigned_id: String) {
+        if self.role != Role::Host {
+            return;
+        }
+        let creating = self.view == AppView::Home;
+        self.link.opened(js_sys::Date::now());
+        self.my_id = assigned_id;
+        self.connecting = false;
+        self.view = AppView::Room;
+        self.sync_host_self_record();
+        self.rebuild_public_players();
+        self.persist_host_session(true);
+        if creating {
+            self.push_toast(
+                "success",
+                "Sala criada!",
+                format!("Compartilhe o link ou código {} com os jogadores.", self.room_code),
+            );
+        } else if self.announce_resume {
+            self.push_toast(
+                "success",
+                "Sala recuperada!",
+                format!(
+                    "Sala {} restaurada com {} bolas sorteadas.",
+                    self.room_code,
+                    self.drawn_numbers.len()
+                ),
+            );
+        }
+        self.announce_resume = false;
+    }
+
+    fn on_host_peer_error(&mut self, err_type: &str, err_msg: String) {
+        if self.role != Role::Host {
+            return;
+        }
+        match err_type {
+            // Erros de uma conexão específica não afetam a sinalização da sala.
+            "peer-unavailable" | "webrtc" if self.link.is_online() => {}
+            "browser-incompatible" | "ssl-unavailable" | "invalid-id" | "invalid-key" => {
+                if self.view == AppView::Home {
+                    self.abort_first_connect(format!("Não foi possível criar a sala: {err_msg}"));
+                } else {
+                    self.fail_attempt();
+                    self.connecting = false;
+                    self.push_toast("error", "Erro na conexão", err_msg);
+                }
             }
-            render_now();
+            "unavailable-id" if self.view == AppView::Home => {
+                // Código já usado por outra sala no mundo: sorteia outro e segue.
+                self.room_code = generate_room_code();
+                self.peer.destroy();
+                self.fail_attempt();
+            }
+            // Ao recarregar a página, o servidor ainda pode segurar o id antigo por instantes.
+            _ => self.fail_attempt(),
         }
     }
 
@@ -856,13 +987,9 @@ impl App {
         self.maybe_prompt_notifications_on_enter();
         self.home_error = None;
         self.connecting = true;
-        self.connected_to_host = false;
         self.role = Role::Player;
         self.room_tab = RoomTab::Card;
         self.room_code = clean_code.clone();
-        self.join_retry_gen += 1;
-        self.join_retry_count = 0;
-        self.player_reconnect_gen += 1;
         self.drawn_numbers.clear();
         self.current_number = None;
         self.winner = None;
@@ -876,23 +1003,17 @@ impl App {
             .and_then(|p| p.my_card);
         self.my_card = preserved_card.or_else(|| Some(BingoCard::generate()));
         render_now();
-
-        self.start_player_peer(false);
+        self.start_networking(false);
     }
 
     fn resume_player_session(&mut self, ps: SavedPlayerSession) {
         self.home_error = None;
         self.connecting = true;
-        self.connected_to_host = false;
         self.role = Role::Player;
         self.room_tab = RoomTab::Card;
         self.room_code = ps.room_code;
         self.my_name = ps.player_name;
         self.my_card = ps.my_card.or_else(|| Some(BingoCard::generate()));
-        self.join_retry_gen += 1;
-        self.join_retry_count = 0;
-        self.player_reconnect_gen += 1;
-        let rgen = self.player_reconnect_gen;
         self.drawn_numbers.clear();
         self.current_number = None;
         self.winner = None;
@@ -902,274 +1023,226 @@ impl App {
         self.unseen_card_hit = false;
         self.view = AppView::Room;
         render_now();
-
-        self.start_player_peer(true);
-        schedule_player_reconnect(rgen, 0);
+        self.start_networking(true);
     }
 
+    /// Botão "Reconectar" (ou "Usar aqui", quando outra aba assumiu a cartela).
     pub fn manual_reconnect(&mut self) {
-        if self.role == Role::Host && self.view == AppView::Room {
-            self.host_retry_count = 0;
-            self.host_retry_gen += 1;
-            self.is_resuming_host = true;
-            self.connected_to_host = false;
-            self.connecting = true;
-            if !self.peer.is_active() {
-                self.start_host_peer(true);
-            } else if self.peer.is_disconnected() {
-                self.peer.reconnect_if_disconnected();
-            } else {
-                self.connecting = false;
-                self.connected_to_host = true;
-                self.is_resuming_host = false;
-            }
-            render_now();
+        if self.role == Role::None || self.view != AppView::Room {
             return;
         }
-        if self.role != Role::Player || self.view != AppView::Room {
-            return;
-        }
-        self.connected_to_host = false;
-        self.connecting = true;
-        self.player_reconnect_gen += 1;
-        let gen = self.player_reconnect_gen;
-        if !self.peer.is_active() || self.peer.is_disconnected() {
-            self.start_player_peer(true);
-        } else {
-            let host_peer_id = room_code_to_peer_id(&self.room_code);
-            self.connect_player_to_host(&host_peer_id, true);
-        }
-        schedule_player_reconnect(gen, 0);
+        self.replaced = false;
+        self.link.hurry(js_sys::Date::now());
+        self.net_tick();
         render_now();
     }
 
-    fn start_player_peer(&mut self, resuming: bool) {
-        let target_host_peer = room_code_to_peer_id(&self.room_code);
-        let jgen = self.join_retry_gen;
-
-        if !resuming {
-            schedule_timeout(11_000, move || {
-                let mut timed_out = false;
-                with_app(|app| {
-                    if app.view == AppView::Home
-                        && app.role == Role::Player
-                        && app.connecting
-                        && app.join_retry_gen == jgen
-                    {
-                        app.connecting = false;
-                        app.join_retry_gen += 1;
-                        app.home_error = Some(format!(
-                            "Não foi possível conectar à sala {}. Confira se o dono está com a sala aberta e tente novamente.",
-                            app.room_code
-                        ));
-                        app.peer.destroy();
-                        app.role = Role::None;
-                        timed_out = true;
-                    }
-                });
-                if timed_out {
-                    render_now();
-                }
-            });
+    /// Uma tentativa de chegar ao dono. O resultado volta por `on_host_channel_open`
+    /// ou por `fail_attempt`; quem decide quando tentar de novo é o `Link`.
+    fn connect_as_player(&mut self, fresh: bool) {
+        if fresh || !self.peer.is_signaling_open() {
+            self.start_player_peer();
+        } else {
+            self.open_host_channel();
         }
+    }
 
+    fn start_player_peer(&mut self) {
         let res = self.peer.start_peer(
             None,
-            move |assigned_id| {
-                let host_peer_id = target_host_peer.clone();
+            |assigned_id| {
                 with_app(|app| {
-                    if app.role != Role::Player {
-                        return;
-                    }
-                    app.my_id = assigned_id;
-                    if !app.connected_to_host {
-                        app.connect_player_to_host(&host_peer_id, resuming);
+                    if app.role == Role::Player && !app.link.is_online() {
+                        app.my_id = assigned_id;
+                        app.open_host_channel();
                     }
                 });
             },
             |_| {},
-            move || {
+            || {
                 with_app(|app| {
-                    if app.role == Role::Player && (app.connecting || app.view == AppView::Room) {
-                        app.peer.reconnect_if_disconnected();
+                    // Com o canal P2P aberto, a sinalização não faz falta.
+                    if app.role == Role::Player && !app.link.is_online() {
+                        app.fail_attempt();
                     }
                 });
             },
-            move |err_type, err_msg| {
-                let mut retry_delay_ms: Option<i32> = None;
-                with_app(|app| {
-                    if app.view == AppView::Home && app.role == Role::Player {
-                        let transient = matches!(
-                            err_type.as_str(),
-                            "peer-unavailable" | "network" | "disconnected" | "socket-error"
-                        );
-                        if transient && app.connecting && app.join_retry_count < 4 {
-                            app.join_retry_count += 1;
-                            let delay = 800 + (app.join_retry_count as i32) * 500;
-                            retry_delay_ms = Some(delay);
-                            return;
-                        }
-
-                        app.connecting = false;
-                        app.join_retry_gen += 1;
-                        let friendly = if err_type == "peer-unavailable" {
-                            format!(
-                                "Sala {} não encontrada. Confira se o dono está com a sala aberta e tente novamente.",
-                                app.room_code
-                            )
-                        } else {
-                            format!("Erro ao conectar: {}", err_msg)
-                        };
-                        app.home_error = Some(friendly);
-                        app.peer.destroy();
-                        app.role = Role::None;
-                    } else if app.view == AppView::Room && app.role == Role::Player {
-                        app.connecting = false;
-                        if err_type != "peer-unavailable"
-                            && err_type != "network"
-                            && err_type != "disconnected"
-                        {
-                            app.push_toast("error", "Erro de conexão", err_msg);
-                        }
-                    }
-                });
-
-                if let Some(delay) = retry_delay_ms {
-                    schedule_timeout(delay, move || {
-                        with_app(|app| {
-                            if app.view == AppView::Home
-                                && app.role == Role::Player
-                                && app.connecting
-                                && app.join_retry_gen == jgen
-                            {
-                                if !app.peer.is_active() {
-                                    app.start_player_peer(false);
-                                } else {
-                                    app.peer.reconnect_if_disconnected();
-                                    let host_peer_id = room_code_to_peer_id(&app.room_code);
-                                    app.connect_player_to_host(&host_peer_id, false);
-                                }
-                            }
-                        });
-                    });
-                } else {
-                    render_now();
-                }
+            |err_type, err_msg| {
+                with_app(|app| app.on_player_peer_error(&err_type, err_msg));
             },
         );
-
         if let Err(e) = res {
-            self.connecting = false;
-            self.join_retry_gen += 1;
-            if self.view == AppView::Home {
-                self.role = Role::None;
-                self.home_error = Some(e);
-            }
-            render_now();
+            self.on_player_peer_error("browser-incompatible", e);
         }
     }
 
-    fn connect_player_to_host(&mut self, host_peer_id: &str, resuming: bool) {
-        match self.peer.connect_to(host_peer_id) {
-            Ok(conn) => {
-                self.peer.attach_connection_handlers(
-                    "host".to_string(),
-                    conn,
-                    move |_| {
-                        with_app(|app| {
-                            app.connected_to_host = true;
-                            app.connecting = false;
-                            app.join_retry_gen += 1;
-                            app.player_reconnect_gen += 1;
-                            app.view = AppView::Room;
-                            app.persist_player_session(true);
-                            let card = app.my_card.as_ref();
-                            let msg = ClientToHost::Join {
-                                player_id: app.my_id.clone(),
-                                name: app.my_name.trim().to_string(),
-                                has_card: card.is_some(),
-                                marked_count: card.map(|c| c.marked_count()).unwrap_or(0),
-                                remaining_to_win: card
-                                    .map(|c| c.remaining_to_win(&app.drawn_numbers, app.mode))
-                                    .unwrap_or(25),
-                            };
-                            if let Ok(json) = serde_json::to_string(&msg) {
-                                app.peer.send_to("host", &json);
-                            }
-                            if resuming {
-                                app.push_toast(
-                                    "success",
-                                    "Reconectado!",
-                                    "Sua cartela e os números foram sincronizados.",
-                                );
-                            }
-                        });
-                        render_now();
-                    },
-                    |_, raw| {
-                        handle_client_incoming_message(&raw);
-                    },
-                    |_| {
-                        with_app(|app| {
-                            if app.role != Role::Player || app.view != AppView::Room {
-                                return;
-                            }
-                            let was_connected = app.connected_to_host;
-                            app.connected_to_host = false;
-                            app.player_reconnect_gen += 1;
-                            let gen = app.player_reconnect_gen;
-                            if was_connected {
-                                app.push_toast(
-                                    "warning",
-                                    "Conexão perdida",
-                                    "Sua cartela continua salva. Reconectando automaticamente...",
-                                );
-                            }
-                            schedule_player_reconnect(gen, 0);
-                        });
-                        render_now();
-                    },
-                    |_, _err| {
-                        with_app(|app| {
-                            if app.role == Role::Player && app.view == AppView::Room {
-                                app.connecting = false;
-                            }
-                        });
-                    },
-                );
-            }
-            Err(e) => {
-                self.connecting = false;
-                self.join_retry_gen += 1;
-                if self.view == AppView::Home {
-                    self.home_error = Some(e);
-                    self.peer.destroy();
-                    self.role = Role::None;
-                }
-                render_now();
-            }
+    fn on_player_peer_error(&mut self, err_type: &str, err_msg: String) {
+        if self.role != Role::Player || self.link.is_online() {
+            return;
         }
+        let joining = self.view == AppView::Home;
+        match err_type {
+            "browser-incompatible" | "ssl-unavailable" | "invalid-id" | "invalid-key" if joining => {
+                self.abort_first_connect(format!("Erro ao conectar: {err_msg}"));
+            }
+            "peer-unavailable" if joining => {
+                self.room_not_found_count += 1;
+                if self.room_not_found_count >= 2 {
+                    self.abort_first_connect(format!(
+                        "Sala {} não encontrada. Confira o código e se o dono está com a sala aberta.",
+                        self.room_code
+                    ));
+                } else {
+                    self.fail_attempt();
+                }
+            }
+            _ => self.fail_attempt(),
+        }
+    }
+
+    fn open_host_channel(&mut self) {
+        let host_peer_id = room_code_to_peer_id(&self.room_code);
+        let Ok(conn) = self.peer.connect_to(&host_peer_id) else {
+            self.fail_attempt();
+            return;
+        };
+        self.peer.attach_connection_handlers(
+            "host".to_string(),
+            conn,
+            |_| {
+                with_app(|app| app.on_host_channel_open());
+                render_now();
+            },
+            |_, raw| handle_client_incoming_message(&raw),
+            |_| {
+                with_app(|app| app.on_host_channel_lost());
+            },
+            |_, _| {
+                // Negociação ICE falhou antes de abrir; depois de aberto, "close" cuida disso.
+                with_app(|app| {
+                    if app.role == Role::Player && !app.link.is_online() {
+                        app.fail_attempt();
+                    }
+                });
+            },
+        );
+    }
+
+    fn on_host_channel_open(&mut self) {
+        if self.role != Role::Player {
+            return;
+        }
+        let returning = self.view == AppView::Room;
+        self.link.opened(js_sys::Date::now());
+        self.connecting = false;
+        self.host_left = false;
+        self.view = AppView::Room;
+        self.persist_player_session(true);
+        let card = self.my_card.as_ref();
+        self.send_to_host(&ClientToHost::Join {
+            player_id: self.my_id.clone(),
+            name: self.my_name.trim().to_string(),
+            has_card: card.is_some(),
+            marked_count: card.map(|c| c.marked_count()).unwrap_or(0),
+            remaining_to_win: card
+                .map(|c| c.remaining_to_win(&self.drawn_numbers, self.mode))
+                .unwrap_or(25),
+            client_id: self.client_id.clone(),
+        });
+        self.announce_resume = returning;
+    }
+
+    fn on_host_channel_lost(&mut self) {
+        if self.role != Role::Player {
+            return;
+        }
+        if !self.link.is_online() {
+            self.fail_attempt();
+            return;
+        }
+        self.link.dropped(js_sys::Date::now());
+        self.stop_rolling();
+        if !self.replaced && !self.host_left {
+            self.push_toast(
+                "warning",
+                "Conexão perdida",
+                "Sua cartela continua salva. Reconectando automaticamente...",
+            );
+        }
+        render_now();
+    }
+
+    /// Primeiro estado completo depois de (re)conectar.
+    fn on_welcome(&mut self, state: PublicRoomState) {
+        if state.protocol >= 2 {
+            self.link.enable_heartbeat();
+        }
+        let missed: Vec<u8> = state
+            .drawn_numbers
+            .iter()
+            .skip(self.drawn_numbers.len())
+            .copied()
+            .collect();
+        self.stop_rolling();
+        self.apply_public_state(state);
+        self.persist_player_session(true);
+        // O Join foi enviado antes de conhecermos os números sorteados.
+        self.send_client_progress();
+
+        if std::mem::take(&mut self.announce_resume) {
+            let on_card = missed
+                .iter()
+                .filter(|&&n| self.my_card.as_ref().is_some_and(|c| c.contains_number(n)))
+                .count();
+            let body = match (missed.len(), on_card) {
+                (0, _) => "Sua cartela e os números foram sincronizados.".to_string(),
+                (n, 0) => format!("{n} bola(s) sincronizada(s); nenhuma na sua cartela."),
+                (n, c) => format!("{n} bola(s) sincronizada(s), {c} na sua cartela. Confira!"),
+            };
+            if on_card > 0 && self.room_tab != RoomTab::Card {
+                self.unseen_card_hit = true;
+            }
+            self.push_toast("success", "Reconectado!", body);
+        }
+        if std::mem::take(&mut self.pending_claim) {
+            self.claim_bingo();
+        }
+    }
+
+    fn stop_rolling(&mut self) {
+        self.is_rolling = false;
+        self.roll_gen += 1;
+    }
+
+    fn send_to_host(&self, msg: &ClientToHost) -> bool {
+        serde_json::to_string(msg)
+            .map(|json| self.peer.send_to("host", &json))
+            .unwrap_or(false)
     }
 
     pub fn leave_room(&mut self) {
         if self.role == Role::Host {
             self.persist_host_session(false);
+            self.broadcast(&HostToClient::HostLeft);
         } else if self.role == Role::Player {
             clear_player_session();
+            self.send_to_host(&ClientToHost::Leave);
         }
         self.auto_draw_gen += 1;
         self.auto_draw_secs = 0;
         self.roll_gen += 1;
-        self.host_retry_gen += 1;
-        self.player_reconnect_gen += 1;
-        self.join_retry_gen += 1;
-        self.is_resuming_host = false;
+        self.net_gen += 1;
         self.is_rolling = false;
         self.unseen_card_hit = false;
-        self.peer.destroy();
+        // Dá tempo de o aviso de saída chegar aos outros.
+        self.peer.destroy_after(400);
+        self.link.reset();
+        self.pending_claim = false;
+        self.replaced = false;
+        self.host_left = false;
+        platform::release_screen();
         self.view = AppView::Home;
         self.role = Role::None;
-        self.connected_to_host = false;
         self.connecting = false;
         self.drawn_numbers.clear();
         self.current_number = None;
@@ -1259,12 +1332,9 @@ impl App {
         self.sync_host_self_record();
         self.rebuild_public_players();
 
-        let msg = HostToClient::GameStarted {
+        self.broadcast(&HostToClient::GameStarted {
             state: self.build_public_state(),
-        };
-        if let Ok(json) = serde_json::to_string(&msg) {
-            self.peer.broadcast(&json);
-        }
+        });
         self.persist_host_session(true);
         self.push_toast("success", "Partida iniciada!", "Sorteie a primeira bola.");
         render_now();
@@ -1288,15 +1358,12 @@ impl App {
         self.roll_gen += 1;
         let gen = self.roll_gen;
 
-        let rolling_msg = HostToClient::DrawRolling { duration_ms };
-        if let Ok(json) = serde_json::to_string(&rolling_msg) {
-            self.peer.broadcast(&json);
-        }
+        self.broadcast(&HostToClient::DrawRolling { duration_ms });
 
         audio::play_tick_sound(self.muted, 0.0);
         render_now();
 
-        schedule_roll_step(gen, 0, duration_ms, Some(target_num));
+        schedule_roll_step(gen, js_sys::Date::now(), duration_ms, Some(target_num));
     }
 
     fn finish_host_draw(&mut self, num: u8) {
@@ -1309,13 +1376,10 @@ impl App {
         self.sync_host_self_record();
         self.rebuild_public_players();
 
-        let msg = HostToClient::NumberDrawn {
+        self.broadcast(&HostToClient::NumberDrawn {
             number: num,
             drawn_numbers: self.drawn_numbers.clone(),
-        };
-        if let Ok(json) = serde_json::to_string(&msg) {
-            self.peer.broadcast(&json);
-        }
+        });
 
         self.on_number_drawn_feedback(num);
         self.persist_host_session(true);
@@ -1378,12 +1442,9 @@ impl App {
         self.sync_host_self_record();
         self.rebuild_public_players();
 
-        let msg = HostToClient::RoundReset {
+        self.broadcast(&HostToClient::RoundReset {
             state: self.build_public_state(),
-        };
-        if let Ok(json) = serde_json::to_string(&msg) {
-            self.peer.broadcast(&json);
-        }
+        });
         self.persist_host_session(true);
         self.push_toast("info", "Nova rodada", "Cartelas renovadas no lobby. Pronto para iniciar!");
         render_now();
@@ -1410,11 +1471,12 @@ impl App {
             Ok(marked) => {
                 self.invalid_cell_idx = None;
                 audio::play_mark_sound(self.muted, marked);
+                if marked {
+                    self.fresh_mark.set(Some(idx));
+                }
                 if self.role == Role::Host {
                     self.sync_host_self_record();
-                    self.rebuild_public_players();
-                    self.broadcast_state_sync();
-                    self.persist_host_session(true);
+                    self.players_changed();
                 } else {
                     self.persist_player_session(true);
                     self.send_client_progress();
@@ -1467,13 +1529,19 @@ impl App {
             }
             render_now();
         } else {
-            let msg = ClientToHost::ClaimBingo {
-                player_id: self.my_id.clone(),
-                player_name: self.my_name.trim().to_string(),
-                card,
-            };
-            if let Ok(json) = serde_json::to_string(&msg) {
-                self.peer.send_to("host", &json);
+            let sent = self.is_connected()
+                && self.send_to_host(&ClientToHost::ClaimBingo {
+                    player_id: self.my_id.clone(),
+                    player_name: self.my_name.trim().to_string(),
+                    card,
+                });
+            if !sent {
+                self.pending_claim = true;
+                self.push_toast(
+                    "warning",
+                    "Sem conexão no momento",
+                    "Seu BINGO! será enviado assim que a sala reconectar.",
+                );
             }
         }
     }
@@ -1499,12 +1567,9 @@ impl App {
             winning_indices,
             card,
         });
-        let msg = HostToClient::BingoApproved {
+        self.broadcast(&HostToClient::BingoApproved {
             state: self.build_public_state(),
-        };
-        if let Ok(json) = serde_json::to_string(&msg) {
-            self.peer.broadcast(&json);
-        }
+        });
         self.persist_host_session(true);
         audio::play_bingo_fanfare(self.muted);
         audio::launch_confetti();
@@ -1546,6 +1611,7 @@ impl App {
             my_card: self.my_card.clone(),
             auto_rejoin,
             saved_at_ms: js_sys::Date::now(),
+            client_id: self.client_id.clone(),
         };
         save_player_session(&session);
     }
@@ -1555,14 +1621,11 @@ impl App {
             return;
         }
         if let Some(card) = self.my_card.as_ref() {
-            let msg = ClientToHost::UpdateProgress {
+            self.send_to_host(&ClientToHost::UpdateProgress {
                 player_id: self.my_id.clone(),
                 marked_count: card.marked_count(),
                 remaining_to_win: card.remaining_to_win(&self.drawn_numbers, self.mode),
-            };
-            if let Ok(json) = serde_json::to_string(&msg) {
-                self.peer.send_to("host", &json);
-            }
+            });
         }
     }
 
@@ -1633,6 +1696,10 @@ impl App {
                 marked_count,
                 remaining_to_win,
                 connected: true,
+                client_id: self.client_id.clone(),
+                ping_ms: None,
+                last_seen_ms: 0.0,
+                heartbeat: false,
             },
         );
     }
@@ -1649,6 +1716,7 @@ impl App {
                 marked_count: r.marked_count,
                 remaining_to_win: r.remaining_to_win,
                 connected: r.connected,
+                ping_ms: r.ping_ms,
             })
             .collect();
         list.sort_by(|a, b| {
@@ -1670,16 +1738,20 @@ impl App {
             current_number: self.current_number,
             players: self.players.clone(),
             winner: self.winner.clone(),
+            protocol: PROTOCOL_VERSION,
+        }
+    }
+
+    fn broadcast(&self, msg: &HostToClient) {
+        if let Ok(json) = serde_json::to_string(msg) {
+            self.peer.broadcast(&json);
         }
     }
 
     fn broadcast_state_sync(&self) {
-        let msg = HostToClient::StateSync {
+        self.broadcast(&HostToClient::StateSync {
             state: self.build_public_state(),
-        };
-        if let Ok(json) = serde_json::to_string(&msg) {
-            self.peer.broadcast(&json);
-        }
+        });
     }
 
     fn apply_public_state(&mut self, state: PublicRoomState) {
@@ -1691,15 +1763,13 @@ impl App {
         self.current_number = state.current_number;
         self.players = state.players;
         self.winner = state.winner;
-        if self.phase == GamePhase::Lobby && self.drawn_numbers.is_empty() {
-            if let Some(card) = self.my_card.as_mut() {
-                if card.marked_count() > 1 {
-                    for i in 0..25 {
-                        card.marked[i] = i == 12;
-                    }
-                    self.persist_player_session(true);
-                }
-            }
+        // Quem perdeu a troca de rodada volta com carimbos de números que não saíram nesta.
+        let stale_marks = self
+            .my_card
+            .as_mut()
+            .is_some_and(|card| card.retain_drawn(&self.drawn_numbers));
+        if stale_marks {
+            self.persist_player_session(true);
         }
     }
 }
@@ -1712,6 +1782,14 @@ fn handle_host_incoming_message(peer_key: &str, raw: &str) {
         if app.role != Role::Host {
             return;
         }
+        let now = js_sys::Date::now();
+        if let Some(rec) = app.host_players.get_mut(peer_key) {
+            rec.last_seen_ms = now;
+            if !rec.connected {
+                rec.connected = true;
+                app.players_changed();
+            }
+        }
         match msg {
             ClientToHost::Join {
                 player_id: _,
@@ -1719,38 +1797,48 @@ fn handle_host_incoming_message(peer_key: &str, raw: &str) {
                 has_card,
                 marked_count,
                 remaining_to_win,
+                client_id,
             } => {
-                let clean_name = if name.trim().is_empty() {
-                    "Jogador".to_string()
-                } else {
-                    name.trim().to_string()
-                };
-                // Remove any previous record/connection with the same name when a player reconnects
-                let stale_keys: Vec<String> = app
+                let was_here = app.host_players.remove(peer_key).is_some();
+                let others: Vec<RosterEntry> = app
                     .host_players
-                    .iter()
-                    .filter(|(k, v)| {
-                        k.as_str() != peer_key
-                            && !v.is_host
-                            && v.name.to_lowercase() == clean_name.to_lowercase()
+                    .values()
+                    .map(|r| RosterEntry {
+                        key: r.id.clone(),
+                        client_id: r.client_id.clone(),
+                        name: r.name.clone(),
+                        connected: r.connected,
                     })
-                    .map(|(k, _)| k.clone())
                     .collect();
-                for old_k in &stale_keys {
-                    app.host_players.remove(old_k);
-                    app.peer.remove_connection(old_k);
+                let resolved = resolve_join(&others, &client_id, &name);
+                if let Some(old_key) = resolved.replaces.as_deref() {
+                    app.host_players.remove(old_key);
+                    if resolved.kick_previous {
+                        if let Ok(json) = serde_json::to_string(&HostToClient::Replaced) {
+                            app.peer.dismiss_connection(old_key, &json);
+                        }
+                    } else {
+                        app.peer.remove_connection(old_key);
+                    }
+                    // O id P2P muda a cada reconexão; o vencedor continua sendo a mesma pessoa.
+                    if let Some(w) = app.winner.as_mut().filter(|w| w.player_id == old_key) {
+                        w.player_id = peer_key.to_string();
+                    }
                 }
-                let is_returning = app.host_players.contains_key(peer_key) || !stale_keys.is_empty();
                 app.host_players.insert(
                     peer_key.to_string(),
                     HostPlayerRecord {
                         id: peer_key.to_string(),
-                        name: clean_name.clone(),
+                        name: resolved.name.clone(),
                         is_host: false,
                         has_card,
                         marked_count,
                         remaining_to_win,
                         connected: true,
+                        client_id,
+                        ping_ms: None,
+                        last_seen_ms: now,
+                        heartbeat: false,
                     },
                 );
                 app.rebuild_public_players();
@@ -1761,11 +1849,34 @@ fn handle_host_incoming_message(peer_key: &str, raw: &str) {
                 if let Ok(json) = serde_json::to_string(&welcome) {
                     app.peer.send_to(peer_key, &json);
                 }
-                app.broadcast_state_sync();
-                app.persist_host_session(true);
-                if !is_returning {
-                    app.push_toast("info", "Novo jogador", format!("{} entrou na sala!", clean_name));
+                app.players_changed();
+                if resolved.replaces.is_none() && !was_here {
+                    app.push_toast(
+                        "info",
+                        "Novo jogador",
+                        format!("{} entrou na sala!", resolved.name),
+                    );
                 }
+            }
+            ClientToHost::Ping { t, rtt_ms } => {
+                if let Some(rec) = app.host_players.get_mut(peer_key) {
+                    rec.heartbeat = true;
+                    let newly_measured = rec.ping_ms.is_none() && rtt_ms.is_some();
+                    rec.ping_ms = rtt_ms;
+                    if newly_measured {
+                        app.players_changed();
+                    }
+                }
+                if let Ok(json) = serde_json::to_string(&HostToClient::Pong { t }) {
+                    app.peer.send_to(peer_key, &json);
+                }
+            }
+            ClientToHost::Leave => {
+                app.peer.remove_connection(peer_key);
+                if let Some(rec) = app.host_players.remove(peer_key) {
+                    app.push_toast("info", "Jogador saiu", format!("{} saiu da sala.", rec.name));
+                }
+                app.players_changed();
             }
             ClientToHost::UpdateProgress {
                 player_id: _,
@@ -1776,8 +1887,7 @@ fn handle_host_incoming_message(peer_key: &str, raw: &str) {
                     rec.marked_count = marked_count;
                     rec.remaining_to_win = remaining_to_win;
                 }
-                app.rebuild_public_players();
-                app.broadcast_state_sync();
+                app.players_changed();
             }
             ClientToHost::ClaimBingo {
                 player_id: _,
@@ -1787,6 +1897,12 @@ fn handle_host_incoming_message(peer_key: &str, raw: &str) {
                 if app.phase != GamePhase::Playing {
                     return;
                 }
+                // O nome da lista já vem desambiguado quando há dois iguais.
+                let player_name = app
+                    .host_players
+                    .get(peer_key)
+                    .map(|r| r.name.clone())
+                    .unwrap_or(player_name);
                 match card.check_win(&app.drawn_numbers, app.mode) {
                     Some(win) => {
                         app.approve_winner(
@@ -1819,12 +1935,24 @@ fn handle_client_incoming_message(raw: &str) {
     let Ok(msg) = serde_json::from_str::<HostToClient>(raw) else {
         return;
     };
+    // Chega a cada poucos segundos: atualiza só o indicador, sem redesenhar a tela.
+    if let HostToClient::Pong { t } = msg {
+        with_app(|app| {
+            let now = js_sys::Date::now();
+            app.link.received(now);
+            app.link.pong(t, now);
+            crate::ui::refresh_connection_indicator(app);
+        });
+        return;
+    }
     with_app(|app| {
         if app.role != Role::Player {
             return;
         }
+        app.link.received(js_sys::Date::now());
         match msg {
-            HostToClient::Welcome { state } | HostToClient::StateSync { state } => {
+            HostToClient::Welcome { state } => app.on_welcome(state),
+            HostToClient::StateSync { state } => {
                 app.apply_public_state(state);
                 app.persist_player_session(true);
             }
@@ -1847,7 +1975,7 @@ fn handle_client_incoming_message(raw: &str) {
                 app.roll_gen += 1;
                 let gen = app.roll_gen;
                 audio::play_tick_sound(app.muted, 0.0);
-                schedule_roll_step(gen, 0, duration_ms, None);
+                schedule_roll_step(gen, js_sys::Date::now(), duration_ms, None);
             }
             HostToClient::NumberDrawn {
                 number,
@@ -1895,140 +2023,74 @@ fn handle_client_incoming_message(raw: &str) {
             HostToClient::Error { message } => {
                 app.push_toast("error", "Aviso da sala", message);
             }
+            HostToClient::Pong { .. } => {} // tratado acima
+            HostToClient::Replaced => {
+                app.replaced = true;
+                app.stop_rolling();
+            }
+            HostToClient::HostLeft => {
+                app.host_left = true;
+                app.stop_rolling();
+            }
         }
     });
     render_now();
 }
 
-fn schedule_host_watchdog(gen: u64) {
-    schedule_timeout(10_000, move || {
-        let keep_watching = with_app(|app| {
-            if app.role != Role::Host || app.view != AppView::Room || app.host_retry_gen != gen {
+fn schedule_net_tick(gen: u64, delay_ms: i32) {
+    schedule_timeout(delay_ms, move || {
+        let keep = with_app(|app| {
+            if app.net_gen != gen {
                 return false;
             }
-            if !is_document_hidden() {
-                if !app.peer.is_active() {
-                    app.is_resuming_host = true;
-                    app.start_host_peer(true);
-                    return false;
-                } else if app.peer.is_disconnected() {
-                    app.connected_to_host = false;
-                    app.peer.reconnect_if_disconnected();
-                    render_now();
-                }
-            }
-            true
+            app.peer.reap();
+            app.net_tick();
+            app.net_gen == gen
         })
-        .unwrap_or(false);
-
-        if keep_watching {
-            schedule_host_watchdog(gen);
+        .unwrap_or(true);
+        if keep {
+            schedule_net_tick(gen, 1_000);
         }
     });
 }
 
-fn schedule_host_signaling_reconnect(gen: u64, attempt: u8) {
-    if attempt >= 20 {
-        return;
+/// Ritmo de "giro do globo". Usa o relógio de verdade: em aba de fundo os timers são
+/// espaçados pelo navegador e contar passos fazia o sorteio demorar mais de 10s.
+fn schedule_roll_step(gen: u64, started_ms: f64, total_ms: u32, target_num: Option<u8>) {
+    let elapsed = (js_sys::Date::now() - started_ms).max(0.0);
+    let remaining = total_ms as f64 - elapsed;
+    let progress = (elapsed / total_ms.max(1) as f64).clamp(0.0, 1.0) as f32;
+    // Desacelera de 85ms para 175ms, como bolas assentando na gaiola.
+    let mut step_ms = (85.0 + progress * progress * 90.0) as f64;
+    if target_num.is_some() {
+        step_ms = step_ms.min(remaining.max(0.0));
     }
-    let delay = if attempt < 4 { 1200 } else { 2800 };
-    schedule_timeout(delay, move || {
-        let should_continue = with_app(|app| {
-            if app.role != Role::Host || app.view != AppView::Room || app.host_retry_gen != gen {
-                return false;
-            }
-            if !app.peer.is_active() {
-                app.is_resuming_host = true;
-                app.start_host_peer(true);
-                return false;
-            }
-            if app.peer.is_disconnected() {
-                app.peer.reconnect_if_disconnected();
-                return true;
-            }
-            false
-        })
-        .unwrap_or(false);
 
-        if should_continue {
-            schedule_host_signaling_reconnect(gen, attempt + 1);
-        }
-    });
-}
-
-fn schedule_player_reconnect(gen: u64, attempt: u8) {
-    if attempt >= 60 {
-        return;
-    }
-    let delay = if attempt < 15 { 2000 } else { 4000 };
-    schedule_timeout(delay, move || {
-        let should_retry = with_app(|app| {
-            if app.role != Role::Player
-                || app.view != AppView::Room
-                || app.connected_to_host
-                || app.player_reconnect_gen != gen
-            {
-                return false;
-            }
-            if !app.peer.is_active() {
-                app.start_player_peer(true);
-                return true;
-            }
-            if app.peer.is_disconnected() {
-                app.peer.reconnect_if_disconnected();
-                return true;
-            }
-            let host_peer_id = room_code_to_peer_id(&app.room_code);
-            app.connect_player_to_host(&host_peer_id, true);
-            true
-        })
-        .unwrap_or(false);
-
-        if should_retry {
-            schedule_player_reconnect(gen, attempt + 1);
-        }
-    });
-}
-
-fn schedule_roll_step(gen: u64, elapsed_ms: u32, total_ms: u32, target_num: Option<u8>) {
-    let progress = (elapsed_ms as f32 / total_ms.max(1) as f32).clamp(0.0, 1.0);
-    // Decelerate from 85ms to 175ms for realistic cage-tumbling rhythm
-    let step_ms = (85.0 + progress * progress * 90.0).round() as u32;
-    let next_elapsed = elapsed_ms + step_ms;
-
-    schedule_timeout(step_ms as i32, move || {
-        enum Action {
-            Continue,
-            FinishHost(u8),
-            Stop,
-        }
-
-        let action = with_app(|app| {
+    schedule_timeout(step_ms.ceil() as i32, move || {
+        let elapsed = js_sys::Date::now() - started_ms;
+        let keep = with_app(|app| {
             if app.roll_gen != gen || app.phase != GamePhase::Playing || !app.is_rolling {
-                return Action::Stop;
+                return false;
             }
-            if next_elapsed >= total_ms {
-                if let Some(num) = target_num {
-                    return Action::FinishHost(num);
+            match target_num {
+                Some(num) if elapsed >= total_ms as f64 => {
+                    app.finish_host_draw(num);
+                    return false;
                 }
+                // O número sorteado não chegou: não deixa o jogador girando para sempre.
+                None if elapsed > total_ms as f64 + 5_000.0 => {
+                    app.stop_rolling();
+                    render_now();
+                    return false;
+                }
+                _ => {}
             }
             audio::play_tick_sound(app.muted, progress);
-            Action::Continue
+            true
         })
-        .unwrap_or(Action::Stop);
-
-        match action {
-            Action::Continue => {
-                schedule_roll_step(gen, next_elapsed, total_ms, target_num);
-            }
-            Action::FinishHost(num) => {
-                with_app(|app| {
-                    if app.roll_gen == gen && app.phase == GamePhase::Playing {
-                        app.finish_host_draw(num);
-                    }
-                });
-            }
-            Action::Stop => {}
+        .unwrap_or(false);
+        if keep {
+            schedule_roll_step(gen, started_ms, total_ms, target_num);
         }
     });
 }
@@ -2220,10 +2282,36 @@ pub fn share_url_for_room(room_code: &str) -> String {
     format!("{}{}?{}", origin, pathname, room_code)
 }
 
-pub fn copy_text_to_clipboard(text: &str) {
-    if let Some(window) = web_sys::window() {
-        let clipboard = window.navigator().clipboard();
-        let _ = clipboard.write_text(text);
+impl App {
+    pub fn copy_to_clipboard(&self, text: String, title: &'static str, body: String) {
+        let shown = text.clone();
+        platform::copy_text(&text, move |ok| {
+            with_app(|app| {
+                if ok {
+                    app.push_toast("success", title, body);
+                } else {
+                    app.push_toast("info", "Copie manualmente", shown);
+                }
+            });
+        });
+    }
+
+    /// Folha de compartilhamento do celular quando existe; senão copia o link.
+    pub fn share_invite(&self) {
+        let link = share_url_for_room(&self.room_code);
+        if platform::can_share() {
+            platform::share_link(
+                "Bingo ao Vivo",
+                &format!("Entre na minha sala de bingo! Código: {}", self.room_code),
+                &link,
+            );
+        } else {
+            self.copy_to_clipboard(
+                link,
+                "Link copiado!",
+                "Envie o link para quem for jogar.".to_string(),
+            );
+        }
     }
 }
 

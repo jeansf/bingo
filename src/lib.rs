@@ -1,8 +1,12 @@
 mod app;
 mod audio;
 mod bingo;
+mod link;
 mod peer;
+mod platform;
 mod protocol;
+mod roster;
+mod scene;
 mod ui;
 
 use std::panic;

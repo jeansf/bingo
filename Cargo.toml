@@ -12,6 +12,7 @@ wasm-bindgen = "0.2"
 js-sys = "0.3"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+qrcodegen = "1.8"
 
 [dependencies.web-sys]
 version = "0.3"
@@ -23,8 +24,10 @@ features = [
   "Clipboard",
   "CssStyleDeclaration",
   "Document",
+  "DomRect",
   "Element",
   "Event",
+  "FontFaceSet",
   "GainNode",
   "HtmlButtonElement",
   "HtmlCanvasElement",
@@ -33,6 +36,7 @@ features = [
   "HtmlSelectElement",
   "KeyboardEvent",
   "Location",
+  "MediaQueryList",
   "MouseEvent",
   "Navigator",
   "Node",
@@ -48,6 +52,14 @@ features = [
   "TouchEvent",
   "TouchList",
   "UrlSearchParams",
+  "WebGl2RenderingContext",
+  "WebGlBuffer",
+  "WebGlFramebuffer",
+  "WebGlProgram",
+  "WebGlShader",
+  "WebGlTexture",
+  "WebGlUniformLocation",
+  "WebGlVertexArrayObject",
   "Window",
   "console",
 ]

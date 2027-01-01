@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,600;9..144,700&family=JetBrains+Mono:wght@600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css?v=bfc60a371fab" />
+  <link rel="stylesheet" href="./styles.css?v=f23e94165a1b" />
 </head>
 <body>
   <canvas id="confetti-canvas" aria-hidden="true"></canvas>
@@ -22,10 +22,18 @@
     </div>
   </div>
 
+  <script>
+    // Opcional: servidores próprios. Um TURN dedicado deixa a conexão mais confiável em redes
+    // móveis e corporativas do que os retransmissores públicos usados por padrão.
+    // window.BINGO_NET = {
+    //   iceServers: [{ urls: 'turn:turn.exemplo.com:3478', username: 'usuario', credential: 'senha' }],
+    //   peer: { host: 'peer.exemplo.com', port: 443, path: '/', secure: true },
+    // };
+  </script>
   <script src="./vendor/peerjs.min.js"></script>
   <script type="module">
-    import init from './pkg/bingo_wasm.js?v=bfc60a371fab';
-    init({ module_or_path: './pkg/bingo_wasm_bg.wasm?v=bfc60a371fab' }).catch((err) => {
+    import init from './pkg/bingo_wasm.js?v=f23e94165a1b';
+    init({ module_or_path: './pkg/bingo_wasm_bg.wasm?v=f23e94165a1b' }).catch((err) => {
       const root = document.getElementById('app-root');
       if (root) {
         root.innerHTML = `<div class="boot-error"><h2>Erro ao carregar WebAssembly</h2><p>${String(err)}</p></div>`;

@@ -168,6 +168,18 @@ impl BingoCard {
         Ok(self.marked[idx])
     }
 
+    /// Apaga carimbos de números que não foram sorteados. Devolve `true` se algo mudou.
+    pub fn retain_drawn(&mut self, drawn_numbers: &[u8]) -> bool {
+        let mut changed = false;
+        for (idx, mark) in self.marked.iter_mut().enumerate() {
+            if *mark && idx != 12 && !drawn_numbers.contains(&self.numbers[idx]) {
+                *mark = false;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Validates whether a specific cell is genuinely marked AND drawn (or FREE center).
     fn is_valid_marked(&self, idx: usize, drawn_numbers: &[u8]) -> bool {
         if idx == 12 {
@@ -329,6 +341,17 @@ mod tests {
         let win = card.check_win(&row0, BingoMode::LineOrDiagonal).unwrap();
         assert_eq!(win.pattern_label, "Linha 1");
         assert_eq!(win.winning_indices, vec![0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn stale_marks_from_previous_round_are_cleared() {
+        let mut card = BingoCard::generate();
+        let (a, b) = (card.numbers[0], card.numbers[1]);
+        card.toggle_cell(0, &[a, b]).unwrap();
+        card.toggle_cell(1, &[a, b]).unwrap();
+        assert!(card.retain_drawn(&[b]));
+        assert!(!card.marked[0] && card.marked[1] && card.marked[12]);
+        assert!(!card.retain_drawn(&[b]));
     }
 
     #[test]
