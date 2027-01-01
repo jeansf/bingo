@@ -1,14 +1,25 @@
 use std::cell::RefCell;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
-use web_sys::{Document, Element, Event, HtmlElement, HtmlInputElement, HtmlSelectElement};
+use web_sys::{
+    Document, Element, Event, HtmlElement, HtmlInputElement, HtmlSelectElement, PointerEvent,
+    TouchEvent,
+};
 
 use crate::app::{
     copy_text_to_clipboard, render_now, share_url_for_room, with_app, with_app_ref, App, AppView,
-    HomeTab, Role, RoomTab,
+    HomeTab, Role, RoomTab, SlideDir,
 };
 use crate::audio;
 use crate::bingo::{letter_color_class, letter_for, BingoCard, BingoMode, GamePhase};
+
+fn consume_slide_class(app: &App) -> &'static str {
+    match app.pending_slide.take() {
+        Some(SlideDir::FromRight) => "slide-from-right",
+        Some(SlideDir::FromLeft) => "slide-from-left",
+        None => "",
+    }
+}
 
 thread_local! {
     static UI_CLOSURES: RefCell<Vec<Closure<dyn FnMut(Event)>>> = RefCell::new(Vec::new());
@@ -187,6 +198,7 @@ fn build_home_html(app: &App) -> String {
     let tab_create_active = if app.home_tab == HomeTab::Create { "active" } else { "" };
     let join_mobile_cls = if app.home_tab == HomeTab::Join { "mobile-show" } else { "mobile-hide" };
     let create_mobile_cls = if app.home_tab == HomeTab::Create { "mobile-show" } else { "mobile-hide" };
+    let slide_cls = consume_slide_class(app);
 
     format!(
         r#"<div class="page-shell home-shell">
@@ -214,7 +226,7 @@ fn build_home_html(app: &App) -> String {
                 <button id="btn-home-tab-create" class="home-tab-btn {tab_create_active}" role="tab">Criar Sala</button>
             </div>
 
-            <main class="home-grid">
+            <main id="home-swipe-area" class="home-grid {slide_cls}">
                 <section class="panel-card player-entry-card {join_highlight} {join_mobile_cls}" aria-labelledby="join-title">
                     <div class="panel-head">
                         <span class="role-tag role-tag-player">Jogador</span>
@@ -310,6 +322,7 @@ fn build_room_html(app: &App) -> String {
         build_finished_html(app)
     } else {
         let tabs_bar = build_room_tabs_html(app);
+        let slide_cls = consume_slide_class(app);
         let tab_content = match app.room_tab {
             RoomTab::Card => build_card_tab_html(app),
             RoomTab::Draw => build_draw_tab_html(app),
@@ -317,7 +330,7 @@ fn build_room_html(app: &App) -> String {
         };
         format!(
             r#"{tabs_bar}
-            <div class="room-tab-stage">
+            <div id="room-swipe-area" class="room-tab-stage {slide_cls}">
                 {tab_content}
             </div>"#
         )
@@ -1150,6 +1163,231 @@ fn bind_home_events(doc: &Document) {
             }
         }
     });
+
+    bind_swipe_area(doc, "home-swipe-area", true);
+}
+
+#[derive(Default)]
+struct SwipeTracker {
+    active: bool,
+    horizontal_locked: bool,
+    start_x: f64,
+    start_y: f64,
+    last_x: f64,
+    last_y: f64,
+}
+
+thread_local! {
+    static SWIPE_TRACKER: RefCell<SwipeTracker> = RefCell::new(SwipeTracker::default());
+}
+
+fn reset_swipe_transform(doc: &Document, id: &str) {
+    if let Some(el) = doc.get_element_by_id(id) {
+        if let Ok(html) = el.dyn_into::<HtmlElement>() {
+            let style = html.style();
+            let _ = style.set_property("transition", "transform 0.18s ease, opacity 0.18s ease");
+            let _ = style.remove_property("transform");
+            let _ = style.remove_property("opacity");
+        }
+    }
+}
+
+fn should_ignore_swipe_target(target: Option<web_sys::EventTarget>) -> bool {
+    let Some(target) = target else {
+        return false;
+    };
+    let Ok(el) = target.dyn_into::<Element>() else {
+        return false;
+    };
+    let tag = el.tag_name();
+    tag == "INPUT" || tag == "SELECT" || tag == "TEXTAREA"
+}
+
+fn is_home_mobile_viewport() -> bool {
+    web_sys::window()
+        .and_then(|w| w.inner_width().ok())
+        .and_then(|v| v.as_f64())
+        .map(|w| w <= 760.0)
+        .unwrap_or(false)
+}
+
+fn swipe_begin(x: f64, y: f64) {
+    SWIPE_TRACKER.with(|s| {
+        let mut st = s.borrow_mut();
+        st.active = true;
+        st.horizontal_locked = false;
+        st.start_x = x;
+        st.start_y = y;
+        st.last_x = x;
+        st.last_y = y;
+    });
+}
+
+fn swipe_update(element_id: &'static str, x: f64, y: f64) {
+    let drag_dx = SWIPE_TRACKER.with(|s| {
+        let mut st = s.borrow_mut();
+        if !st.active {
+            return None;
+        }
+        st.last_x = x;
+        st.last_y = y;
+        let dx = x - st.start_x;
+        let dy = y - st.start_y;
+        if !st.horizontal_locked {
+            if dy.abs() > 14.0 && dy.abs() >= dx.abs() {
+                st.active = false;
+                return None;
+            }
+            if dx.abs() > 14.0 && dx.abs() > dy.abs() * 1.2 {
+                st.horizontal_locked = true;
+            }
+        }
+        if st.horizontal_locked {
+            Some(dx)
+        } else {
+            None
+        }
+    });
+
+    if let Some(dx) = drag_dx {
+        if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+            if let Some(el) = doc.get_element_by_id(element_id) {
+                if let Ok(html) = el.dyn_into::<HtmlElement>() {
+                    let style = html.style();
+                    let offset = (dx * 0.35).clamp(-90.0, 90.0);
+                    let opacity = 1.0 - (dx.abs() / 480.0).min(0.22);
+                    let _ = style.set_property("transition", "none");
+                    let _ = style.set_property("transform", &format!("translateX({:.1}px)", offset));
+                    let _ = style.set_property("opacity", &format!("{:.2}", opacity));
+                }
+            }
+        }
+    }
+}
+
+fn swipe_finish(element_id: &'static str, is_home: bool) {
+    let swipe_delta = SWIPE_TRACKER.with(|s| {
+        let mut st = s.borrow_mut();
+        let was_active = st.active;
+        let locked = st.horizontal_locked;
+        let dx = st.last_x - st.start_x;
+        let dy = st.last_y - st.start_y;
+        st.active = false;
+        st.horizontal_locked = false;
+        if was_active && locked && dx.abs() >= 48.0 && dx.abs() > dy.abs() * 1.2 {
+            if dx < 0.0 {
+                Some(1)
+            } else {
+                Some(-1)
+            }
+        } else {
+            None
+        }
+    });
+
+    if let Some(delta) = swipe_delta {
+        with_app(|app| {
+            if is_home {
+                app.swipe_home_tab(delta);
+            } else {
+                app.swipe_room_tab(delta);
+            }
+        });
+    } else if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+        reset_swipe_transform(&doc, element_id);
+    }
+}
+
+fn swipe_cancel(element_id: &'static str) {
+    SWIPE_TRACKER.with(|s| {
+        let mut st = s.borrow_mut();
+        st.active = false;
+        st.horizontal_locked = false;
+    });
+    if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+        reset_swipe_transform(&doc, element_id);
+    }
+}
+
+fn bind_swipe_area(doc: &Document, element_id: &'static str, is_home: bool) {
+    // Mobile TouchEvent handlers
+    add_listener(doc, element_id, "touchstart", move |e| {
+        if is_home && !is_home_mobile_viewport() {
+            return;
+        }
+        let Ok(te) = e.dyn_into::<TouchEvent>() else {
+            return;
+        };
+        if te.touches().length() != 1 || should_ignore_swipe_target(te.target()) {
+            SWIPE_TRACKER.with(|s| s.borrow_mut().active = false);
+            return;
+        }
+        if let Some(touch) = te.touches().get(0) {
+            swipe_begin(touch.client_x() as f64, touch.client_y() as f64);
+        }
+    });
+
+    add_listener(doc, element_id, "touchmove", move |e| {
+        let Ok(te) = e.dyn_into::<TouchEvent>() else {
+            return;
+        };
+        if let Some(touch) = te.touches().get(0) {
+            swipe_update(element_id, touch.client_x() as f64, touch.client_y() as f64);
+        }
+    });
+
+    add_listener(doc, element_id, "touchend", move |_| {
+        swipe_finish(element_id, is_home);
+    });
+
+    add_listener(doc, element_id, "touchcancel", move |_| {
+        swipe_cancel(element_id);
+    });
+
+    // PointerEvent fallback for mouse / stylus drag (ignores touch to avoid double-handling)
+    add_listener(doc, element_id, "pointerdown", move |e| {
+        if is_home && !is_home_mobile_viewport() {
+            return;
+        }
+        let Ok(pe) = e.dyn_into::<PointerEvent>() else {
+            return;
+        };
+        if pe.pointer_type() == "touch" || pe.button() != 0 || should_ignore_swipe_target(pe.target())
+        {
+            return;
+        }
+        swipe_begin(pe.client_x() as f64, pe.client_y() as f64);
+    });
+
+    add_listener(doc, element_id, "pointermove", move |e| {
+        let Ok(pe) = e.dyn_into::<PointerEvent>() else {
+            return;
+        };
+        if pe.pointer_type() == "touch" {
+            return;
+        }
+        swipe_update(element_id, pe.client_x() as f64, pe.client_y() as f64);
+    });
+
+    add_listener(doc, element_id, "pointerup", move |e| {
+        let Ok(pe) = e.dyn_into::<PointerEvent>() else {
+            return;
+        };
+        if pe.pointer_type() == "touch" {
+            return;
+        }
+        swipe_finish(element_id, is_home);
+    });
+
+    add_listener(doc, element_id, "pointercancel", move |e| {
+        let Ok(pe) = e.dyn_into::<PointerEvent>() else {
+            return;
+        };
+        if pe.pointer_type() == "touch" {
+            return;
+        }
+        swipe_cancel(element_id);
+    });
 }
 
 fn sync_other_name_input(other_id: &str, val: &str) {
@@ -1163,6 +1401,9 @@ fn sync_other_name_input(other_id: &str, val: &str) {
 }
 
 fn bind_room_events(doc: &Document, phase: GamePhase, has_card: bool) {
+    if phase != GamePhase::Finished {
+        bind_swipe_area(doc, "room-swipe-area", false);
+    }
     add_listener(doc, "btn-leave-room", "click", |_| {
         with_app(|app| app.leave_room());
     });

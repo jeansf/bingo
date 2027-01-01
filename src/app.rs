@@ -34,6 +34,12 @@ pub enum RoomTab {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlideDir {
+    FromRight,
+    FromLeft,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     None,
     Host,
@@ -72,6 +78,8 @@ pub struct App {
     pub view: AppView,
     pub home_tab: HomeTab,
     pub room_tab: RoomTab,
+    pub pending_slide: std::cell::Cell<Option<SlideDir>>,
+    pub last_swipe_ms: f64,
     pub role: Role,
     pub my_id: String,
     pub my_name: String,
@@ -131,6 +139,8 @@ pub fn init_app() -> Rc<RefCell<App>> {
         view: AppView::Home,
         home_tab: initial_home_tab,
         room_tab: RoomTab::Card,
+        pending_slide: std::cell::Cell::new(None),
+        last_swipe_ms: 0.0,
         role: Role::None,
         my_id: String::new(),
         my_name: saved_name,
@@ -243,17 +253,68 @@ impl App {
     }
 
     pub fn set_home_tab(&mut self, tab: HomeTab) {
+        if self.home_tab != tab {
+            let dir = match (self.home_tab, tab) {
+                (HomeTab::Join, HomeTab::Create) => SlideDir::FromRight,
+                (HomeTab::Create, HomeTab::Join) => SlideDir::FromLeft,
+                _ => SlideDir::FromRight,
+            };
+            self.pending_slide.set(Some(dir));
+        }
         self.home_tab = tab;
         self.home_error = None;
         render_now();
     }
 
+    pub fn swipe_home_tab(&mut self, delta: i32) {
+        let next = match (self.home_tab, delta) {
+            (HomeTab::Join, d) if d > 0 => HomeTab::Create,
+            (HomeTab::Create, d) if d < 0 => HomeTab::Join,
+            _ => return,
+        };
+        self.last_swipe_ms = js_sys::Date::now();
+        self.set_home_tab(next);
+    }
+
+    fn room_tab_order(&self) -> [RoomTab; 3] {
+        if self.role == Role::Host {
+            [RoomTab::Draw, RoomTab::Card, RoomTab::Players]
+        } else {
+            [RoomTab::Card, RoomTab::Draw, RoomTab::Players]
+        }
+    }
+
     pub fn set_room_tab(&mut self, tab: RoomTab) {
+        if self.room_tab != tab {
+            let order = self.room_tab_order();
+            let old_idx = order.iter().position(|&t| t == self.room_tab).unwrap_or(0);
+            let new_idx = order.iter().position(|&t| t == tab).unwrap_or(0);
+            let dir = if new_idx > old_idx {
+                SlideDir::FromRight
+            } else {
+                SlideDir::FromLeft
+            };
+            self.pending_slide.set(Some(dir));
+        }
         self.room_tab = tab;
         if tab == RoomTab::Card {
             self.unseen_card_hit = false;
         }
         render_now();
+    }
+
+    pub fn swipe_room_tab(&mut self, delta: i32) {
+        if self.phase == GamePhase::Finished {
+            return;
+        }
+        let order = self.room_tab_order();
+        let idx = order.iter().position(|&t| t == self.room_tab).unwrap_or(0) as i32;
+        let next_idx = idx + delta;
+        if next_idx < 0 || next_idx >= order.len() as i32 {
+            return;
+        }
+        self.last_swipe_ms = js_sys::Date::now();
+        self.set_room_tab(order[next_idx as usize]);
     }
 
     pub fn create_room(&mut self) {
@@ -725,6 +786,9 @@ impl App {
     }
 
     pub fn click_card_cell(&mut self, idx: usize) {
+        if js_sys::Date::now() - self.last_swipe_ms < 250.0 {
+            return;
+        }
         if self.phase != GamePhase::Playing {
             if self.phase == GamePhase::Lobby {
                 self.push_toast(

@@ -691,6 +691,40 @@ select,
 
 .room-tab-stage {
   display: block;
+  min-height: 60dvh;
+  touch-action: pan-y;
+  will-change: transform, opacity;
+  user-select: none;
+}
+
+.slide-from-right {
+  animation: slideFromRight 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.slide-from-left {
+  animation: slideFromLeft 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes slideFromRight {
+  0% {
+    opacity: 0.4;
+    transform: translateX(34px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes slideFromLeft {
+  0% {
+    opacity: 0.4;
+    transform: translateX(-34px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateX(0);
+  }
 }
 
 /* ---------- Card Focus View ---------- */
