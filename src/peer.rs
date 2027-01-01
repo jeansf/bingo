@@ -33,16 +33,18 @@ impl PeerBridge {
         self._void_closures.clear();
     }
 
-    pub fn start_peer<FOpen, FConn, FErr>(
+    pub fn start_peer<FOpen, FConn, FDisc, FErr>(
         &mut self,
         custom_id: Option<&str>,
         on_open: FOpen,
         on_connection: FConn,
+        on_disconnected: FDisc,
         on_error: FErr,
     ) -> Result<(), String>
     where
         FOpen: FnMut(String) + 'static,
         FConn: FnMut(JsValue) + 'static,
+        FDisc: FnMut() + 'static,
         FErr: FnMut(String, String) + 'static,
     {
         self.destroy();
@@ -79,6 +81,13 @@ impl PeerBridge {
         register_on(&peer, "connection", conn_closure.as_ref().unchecked_ref());
         self._closures.push(conn_closure);
 
+        let mut on_disc_cb = on_disconnected;
+        let disc_closure = Closure::wrap(Box::new(move || {
+            on_disc_cb();
+        }) as Box<dyn FnMut()>);
+        register_on(&peer, "disconnected", disc_closure.as_ref().unchecked_ref());
+        self._void_closures.push(disc_closure);
+
         let mut on_err_cb = on_error;
         let err_closure = Closure::wrap(Box::new(move |err: JsValue| {
             let err_type = Reflect::get(&err, &JsValue::from_str("type"))
@@ -96,6 +105,47 @@ impl PeerBridge {
 
         self.peer = Some(peer);
         Ok(())
+    }
+
+    pub fn is_active(&self) -> bool {
+        let Some(peer) = self.peer.as_ref() else {
+            return false;
+        };
+        let destroyed = Reflect::get(peer, &JsValue::from_str("destroyed"))
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        !destroyed
+    }
+
+    pub fn is_disconnected(&self) -> bool {
+        let Some(peer) = self.peer.as_ref() else {
+            return true;
+        };
+        Reflect::get(peer, &JsValue::from_str("disconnected"))
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    }
+
+    pub fn reconnect_if_disconnected(&self) -> bool {
+        let Some(peer) = self.peer.as_ref() else {
+            return false;
+        };
+        let destroyed = Reflect::get(peer, &JsValue::from_str("destroyed"))
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let disconnected = Reflect::get(peer, &JsValue::from_str("disconnected"))
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if !destroyed && disconnected {
+            call_method0(peer, "reconnect");
+            true
+        } else {
+            false
+        }
     }
 
     pub fn connect_to(&mut self, target_peer_id: &str) -> Result<JsValue, String> {
@@ -117,17 +167,19 @@ impl PeerBridge {
         Ok(conn)
     }
 
-    pub fn attach_connection_handlers<FOpen, FData, FClose>(
+    pub fn attach_connection_handlers<FOpen, FData, FClose, FErr>(
         &mut self,
         key: String,
         conn: JsValue,
         on_open: FOpen,
         on_data: FData,
         on_close: FClose,
+        on_error: FErr,
     ) where
         FOpen: FnMut(String) + 'static,
         FData: FnMut(String, String) + 'static,
         FClose: FnMut(String) + 'static,
+        FErr: FnMut(String, String) + 'static,
     {
         let key_open = key.clone();
         let mut on_open_cb = on_open;
@@ -158,6 +210,18 @@ impl PeerBridge {
         }) as Box<dyn FnMut()>);
         register_on(&conn, "close", close_cb.as_ref().unchecked_ref());
         self._void_closures.push(close_cb);
+
+        let key_err = key.clone();
+        let mut on_err_cb = on_error;
+        let err_cb = Closure::wrap(Box::new(move |err: JsValue| {
+            let err_msg = Reflect::get(&err, &JsValue::from_str("message"))
+                .ok()
+                .and_then(|v| v.as_string())
+                .unwrap_or_else(|| "Erro no canal P2P".to_string());
+            on_err_cb(key_err.clone(), err_msg);
+        }) as Box<dyn FnMut(JsValue)>);
+        register_on(&conn, "error", err_cb.as_ref().unchecked_ref());
+        self._closures.push(err_cb);
 
         self.connections.insert(key, conn);
     }
@@ -220,11 +284,14 @@ fn register_on(target: &JsValue, event: &str, cb: &JsValue) {
 fn build_peer_options() -> Result<Object, String> {
     let opts = Object::new();
     let _ = Reflect::set(&opts, &JsValue::from_str("debug"), &JsValue::from_f64(1.0));
+    let _ = Reflect::set(&opts, &JsValue::from_str("pingInterval"), &JsValue::from_f64(5000.0));
 
     let ice_servers = Array::new();
     for url in [
         "stun:stun.l.google.com:19302",
         "stun:stun1.l.google.com:19302",
+        "stun:stun2.l.google.com:19302",
+        "stun:stun.cloudflare.com:3478",
     ] {
         let server = Object::new();
         let _ = Reflect::set(&server, &JsValue::from_str("urls"), &JsValue::from_str(url));
