@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::{
@@ -22,6 +22,26 @@ fn consume_slide_class(app: &App) -> &'static str {
 
 thread_local! {
     static UI_CLOSURES: RefCell<Vec<Closure<dyn FnMut(Event)>>> = RefCell::new(Vec::new());
+    static LAST_ANIMATED_DRAW_SEQ: Cell<u64> = const { Cell::new(0) };
+}
+
+fn should_animate_ball_reveal(app: &App) -> bool {
+    let cur_seq = app.last_draw_alert.as_ref().map(|a| a.seq).unwrap_or(0);
+    if cur_seq == 0 {
+        LAST_ANIMATED_DRAW_SEQ.with(|c| c.set(0));
+        return false;
+    }
+    if app.is_rolling {
+        return false;
+    }
+    LAST_ANIMATED_DRAW_SEQ.with(|c| {
+        if c.get() != cur_seq {
+            c.set(cur_seq);
+            true
+        } else {
+            false
+        }
+    })
 }
 
 fn clear_closures() {
@@ -71,9 +91,10 @@ pub fn render() {
     clear_closures();
 
     let (html, view, phase, has_card) = with_app_ref(|app| {
+        let animate_ball = should_animate_ball_reveal(app);
         let html = match app.view {
             AppView::Home => build_home_html(app),
-            AppView::Room => build_room_html(app),
+            AppView::Room => build_room_html(app, animate_ball),
         };
         (html, app.view, app.phase, app.my_card.is_some())
     })
@@ -412,7 +433,7 @@ fn icon_users() -> &'static str {
     r#"<svg class="ui-icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>"#
 }
 
-fn build_room_html(app: &App) -> String {
+fn build_room_html(app: &App, animate_ball: bool) -> String {
     let is_host = app.role == Role::Host;
     let role_badge = if is_host {
         r#"<span class="role-tag role-tag-host">Dono</span>"#
@@ -438,7 +459,7 @@ fn build_room_html(app: &App) -> String {
         String::new()
     };
 
-    let ball_rail = build_live_ball_rail(app);
+    let ball_rail = build_live_ball_rail(app, animate_ball);
 
     let body = if app.phase == GamePhase::Finished {
         build_finished_html(app)
@@ -447,7 +468,7 @@ fn build_room_html(app: &App) -> String {
         let slide_cls = consume_slide_class(app);
         let tab_content = match app.room_tab {
             RoomTab::Card => build_card_tab_html(app),
-            RoomTab::Draw => build_draw_tab_html(app),
+            RoomTab::Draw => build_draw_tab_html(app, animate_ball),
             RoomTab::Players => build_players_panel(&app.players, &app.my_id, app.phase),
         };
         format!(
@@ -488,7 +509,7 @@ fn build_room_html(app: &App) -> String {
     )
 }
 
-fn build_live_ball_rail(app: &App) -> String {
+fn build_live_ball_rail(app: &App, animate_ball: bool) -> String {
     if app.phase != GamePhase::Playing || app.room_tab == RoomTab::Draw {
         return String::new();
     }
@@ -538,6 +559,8 @@ fn build_live_ball_rail(app: &App) -> String {
                 .map(|c| c.contains_number(num))
                 .unwrap_or(false);
             let hit_cls = if on_card { "rail-ball-hit" } else { "" };
+            let emerge_cls = if animate_ball { "ball-emerge-rail" } else { "" };
+            let shift_cls = if animate_ball { "rail-track-shift" } else { "" };
             let seq = app.last_draw_alert.as_ref().map(|a| a.seq).unwrap_or(0);
             let jump_btn = if app.role == Role::Host && app.room_tab != RoomTab::Card && on_card {
                 r#"<button id="btn-jump-card" class="rail-hit-chip" title="Ir para cartela">Na cartela</button>"#
@@ -551,11 +574,11 @@ fn build_live_ball_rail(app: &App) -> String {
                 r#"<div id="ball-rail" class="ball-rail {hit_cls}" data-seq="{seq}" aria-live="polite">
                     {mini_drum}
                     <div class="rail-track-surface">
-                        <div id="banner-rolling-ball" class="rail-active-ball {ball_cls} {hit_cls} ball-emerge-rail">
+                        <div id="banner-rolling-ball" class="rail-active-ball {ball_cls} {hit_cls} {emerge_cls}">
                             <span class="ball-letter">{letter}</span>
                             <span class="ball-num">{num:02}</span>
                         </div>
-                        <div class="rail-history-track rail-track-shift">
+                        <div class="rail-history-track {shift_cls}">
                             {recent_slots}
                         </div>
                     </div>
@@ -775,10 +798,20 @@ fn build_globe_cage_balls_html(drawn: &[u8]) -> String {
     out
 }
 
-fn build_globe_drum_html(rolling: bool, hero_ball_html: &str, drawn: &[u8]) -> String {
+fn build_globe_drum_html(
+    rolling: bool,
+    hero_ball_html: &str,
+    drawn: &[u8],
+    animate_ball: bool,
+) -> String {
     let rolling_cls = if rolling { "rolling" } else { "" };
     let cage_balls = build_globe_cage_balls_html(drawn);
     let track_tail = build_rail_slots_html(drawn, !rolling);
+    let shift_cls = if animate_ball && !rolling {
+        "rail-track-shift"
+    } else {
+        ""
+    };
     format!(
         r#"<div class="bingo-globe-drum {rolling_cls}">
             <div class="globe-glass-sphere">
@@ -790,14 +823,14 @@ fn build_globe_drum_html(rolling: bool, hero_ball_html: &str, drawn: &[u8]) -> S
                 <div class="chute-funnel" aria-hidden="true"></div>
                 <div class="globe-exit-track">
                     {hero_ball_html}
-                    <div class="exit-track-tail">{track_tail}</div>
+                    <div class="exit-track-tail {shift_cls}">{track_tail}</div>
                 </div>
             </div>
         </div>"#
     )
 }
 
-fn build_draw_tab_html(app: &App) -> String {
+fn build_draw_tab_html(app: &App, animate_ball: bool) -> String {
     if app.phase == GamePhase::Lobby {
         if app.role == Role::Host {
             let mode_picker = build_mode_picker_html("btn-lobby-mode", app.mode);
@@ -853,8 +886,9 @@ fn build_draw_tab_html(app: &App) -> String {
             Some(num) => {
                 let letter = letter_for(num);
                 let cls = letter_color_class(letter);
+                let emerge_cls = if animate_ball { "ball-emerge-hero" } else { "" };
                 format!(
-                    r#"<div id="hero-rolling-ball" class="bingo-ball-hero {cls}">
+                    r#"<div id="hero-rolling-ball" class="bingo-ball-hero {cls} {emerge_cls}">
                         <span class="hero-ball-letter">{letter}</span>
                         <span class="hero-ball-number">{num:02}</span>
                     </div>"#
@@ -868,7 +902,12 @@ fn build_draw_tab_html(app: &App) -> String {
         }
     };
 
-    let drum_html = build_globe_drum_html(app.is_rolling, &hero_ball_html, &app.drawn_numbers);
+    let drum_html = build_globe_drum_html(
+        app.is_rolling,
+        &hero_ball_html,
+        &app.drawn_numbers,
+        animate_ball,
+    );
     let drawn_count = app.drawn_numbers.len();
     let hit_card_btn = if !app.is_rolling {
         match (app.current_number, app.my_card.as_ref()) {

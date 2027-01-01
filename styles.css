@@ -1563,7 +1563,7 @@ select,
   overflow: hidden;
 }
 
-.bingo-globe-drum:not(.rolling) .exit-track-tail {
+.exit-track-tail.rail-track-shift {
   animation: railTrackShift 0.44s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
@@ -1584,7 +1584,7 @@ select,
     0 8px 18px rgba(24, 30, 42, 0.24);
 }
 
-.bingo-ball-hero:not(.ball-empty):not(.ball-waiting) {
+.bingo-ball-hero.ball-emerge-hero {
   animation: ballRollOutTrack 0.6s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 

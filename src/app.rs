@@ -1030,7 +1030,6 @@ impl App {
         let Some(card) = self.my_card.as_mut() else {
             return;
         };
-        let clicked_num = card.numbers.get(idx).copied().unwrap_or(0);
         match card.toggle_cell(idx, &self.drawn_numbers) {
             Ok(marked) => {
                 self.invalid_cell_idx = None;
@@ -1049,11 +1048,6 @@ impl App {
             Err(_) => {
                 audio::play_invalid_sound(self.muted);
                 self.invalid_cell_idx = Some(idx);
-                self.push_toast(
-                    "warning",
-                    "Ainda não foi sorteado!",
-                    format!("O número {} ainda não saiu no globo.", clicked_num),
-                );
                 render_now();
                 schedule_timeout(550, move || {
                     with_app(|app| {
