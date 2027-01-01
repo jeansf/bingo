@@ -93,6 +93,50 @@ const BRASS: [f32; 4] = [0.78, 0.52, 0.2, 1.0];
 const WOOD: [f32; 4] = [0.115, 0.036, 0.013, 0.0];
 const GOLD: [f32; 4] = [0.95, 0.62, 0.17, 1.0];
 
+/// Impulso e giro mínimos para soltar o globo valer um sorteio: um esbarrão não sorteia.
+const THROW_SPEED: f32 = 3.0;
+const THROW_SWEEP: f32 = 0.5;
+
+/// O gesto em andamento sobre a cena.
+struct Drag {
+    pointer: i32,
+    at: (f32, f32),
+    kind: DragKind,
+    /// Altura do dedo nos últimos instantes (ms, pixels), para medir o impulso ao soltar.
+    trail: Vec<(f64, f32)>,
+}
+
+impl Drag {
+    fn track(&mut self, now: f64, y: f32) {
+        self.trail.push((now, y));
+        // Guarda uma amostra além da janela: em aparelho lento o navegador junta os movimentos
+        // e elas chegam bem espaçadas.
+        while self.trail.len() > 2 && now - self.trail[1].0 > 100.0 {
+            self.trail.remove(0);
+        }
+    }
+
+    /// Pixels por segundo no fim do gesto; zero se o dedo parou antes de soltar.
+    fn speed(&self, now: f64) -> f32 {
+        match (self.trail.first(), self.trail.last()) {
+            (Some(&(t0, y0)), Some(&(t1, y1))) if t1 > t0 && now - t1 < 100.0 => {
+                (y1 - y0) / ((t1 - t0) / 1000.0) as f32
+            }
+            _ => 0.0,
+        }
+    }
+}
+
+enum DragKind {
+    /// Gira a câmera.
+    Look,
+    /// Pegou no globo, mas ainda não se sabe se vai girá-lo ou olhar em volta. Traz os
+    /// radianos por pixel.
+    Undecided(f32),
+    /// Gira o globo: radianos por pixel e quanto já girou.
+    Spin(f32, f32),
+}
+
 /// Troca da bola na barra da aba Cartela.
 struct Reveal {
     num: u8,
@@ -138,7 +182,7 @@ struct Scene {
     home_spin: [f32; 5],
     yaw: f32,
     pitch: f32,
-    dragging: Option<(f32, f32)>,
+    dragging: Option<Drag>,
     last_ts: f64,
     slow_frames: f32,
     /// 2 = completo, 1 = resolução menor, 0 = também sem sombras.
@@ -323,8 +367,15 @@ impl Scene {
                 d.settle();
                 d
             });
-            if input.rolling && !(self.rolling && same_mode) && !self.reduced_motion {
-                drum.turn_for(input.stops_in);
+            if input.rolling && !(self.rolling && same_mode) {
+                // O sorteio toma o globo da mão de quem estiver brincando com ele.
+                if matches!(self.dragging, Some(Drag { kind: DragKind::Spin(..), .. })) {
+                    self.dragging = None;
+                    drum.release(drum.omega);
+                }
+                if !self.reduced_motion {
+                    drum.turn_for(input.stops_in);
+                }
             }
             match (input.on_rail, new_ball) {
                 (Some((num, elapsed)), _) if self.run.as_ref().is_none_or(|r| r.num != num) => {
@@ -860,7 +911,30 @@ impl Scene {
         }
     }
 
-    fn pointer_down(&mut self, x: f32, y: f32) {
+    /// Radianos de giro por pixel arrastado, se `(x, y)` estiver sobre o globo ou a manivela.
+    fn grip(&self, x: f32, y: f32) -> Option<f32> {
+        if self.mode != Mode::Globe {
+            return None;
+        }
+        let (w, h) = (self.canvas.client_width() as f32, self.canvas.client_height() as f32);
+        if w < 2.0 || h < 2.0 {
+            return None;
+        }
+        let (target, tilt, half_w, half_h) = GLOBE_VIEW;
+        let m = Self::camera_at(w / h, target, tilt, half_w, half_h, 0.0, 0.0).0;
+        let pixel = |p: V3| {
+            let row = |r: usize| m[r] * p.x + m[4 + r] * p.y + m[8 + r] * p.z + m[12 + r];
+            ((row(0) / row(3) + 1.0) * 0.5 * w, (1.0 - row(1) / row(3)) * 0.5 * h)
+        };
+        let (cx, cy) = pixel(DRUM_CENTER);
+        let radius = pixel(DRUM_CENTER + v3(1.0, 0.0, 0.0)).0 - cx;
+        let on_globe = (x - cx).hypot(y - cy) < radius * 1.2;
+        let on_crank = (1.0..1.9).contains(&((x - cx) / radius)) && (y - cy).abs() < radius * 0.6;
+        // Com a mão na frente do globo, a superfície anda junto com o dedo.
+        (on_globe || on_crank).then_some(1.0 / radius)
+    }
+
+    fn pointer_down(&mut self, pointer: i32, (x, y): (f32, f32), at: (f32, f32), now: f64) {
         if self.mode == Mode::Home {
             let w = self.canvas.client_width().max(1) as f32;
             let aspect = w / self.canvas.client_height().max(1) as f32;
@@ -869,17 +943,61 @@ impl Scene {
             if (0.0..5.0).contains(&i) {
                 self.home_spin[i as usize] += TAU * 2.0;
             }
-        } else if self.mode != Mode::Rail {
-            self.dragging = Some((x, y));
+        } else if self.mode != Mode::Rail && self.dragging.is_none() {
+            // Durante o sorteio o globo não é de ninguém.
+            let free = !self.rolling && self.run.is_none();
+            let kind = match self.grip(x, y).filter(|_| free) {
+                Some(rate) => DragKind::Undecided(rate),
+                None => DragKind::Look,
+            };
+            self.dragging = Some(Drag { pointer, at, kind, trail: vec![(now, at.1)] });
         }
     }
 
-    fn pointer_move(&mut self, x: f32, y: f32) {
-        if let Some((px, py)) = self.dragging {
-            self.yaw += (x - px) * 0.011;
-            self.pitch = (self.pitch + (y - py) * 0.006).clamp(-0.25, 0.75);
-            self.dragging = Some((x, y));
+    fn pointer_move(&mut self, pointer: i32, (x, y): (f32, f32), now: f64) -> bool {
+        let Some(drag) = self.dragging.as_mut().filter(|d| d.pointer == pointer) else {
+            return false;
+        };
+        let (dx, dy) = (x - drag.at.0, y - drag.at.1);
+        drag.track(now, y);
+        if let DragKind::Undecided(rate) = drag.kind {
+            if dx.hypot(dy) < 6.0 {
+                return false;
+            }
+            drag.kind = if dy.abs() >= dx.abs() * 0.8 {
+                if let Some(d) = self.drum.as_mut() {
+                    d.grab();
+                }
+                DragKind::Spin(rate, 0.0)
+            } else {
+                DragKind::Look
+            };
         }
+        drag.at = (x, y);
+        if let DragKind::Spin(rate, swept) = &mut drag.kind {
+            *swept += dy * *rate;
+            if let Some(d) = self.drum.as_mut() {
+                d.drag(dy * *rate);
+            }
+        } else {
+            self.yaw += dx * 0.011;
+            self.pitch = (self.pitch + dy * 0.006).clamp(-0.25, 0.75);
+        }
+        true
+    }
+
+    /// Fim do gesto. `true` quando o globo foi solto com impulso de sorteio.
+    fn pointer_up(&mut self, pointer: i32, now: f64) -> bool {
+        let Some(drag) = self.dragging.take_if(|d| d.pointer == pointer) else {
+            return false;
+        };
+        let pace = drag.speed(now);
+        let (DragKind::Spin(rate, swept), Some(drum)) = (drag.kind, self.drum.as_mut()) else {
+            return false;
+        };
+        let speed = pace * rate;
+        drum.release(speed);
+        swept.abs() > THROW_SWEEP && speed.abs() > THROW_SPEED && speed * swept > 0.0
     }
 }
 
@@ -945,6 +1063,10 @@ fn request_frame() {
     });
 }
 
+fn client(e: &PointerEvent) -> (f32, f32) {
+    (e.client_x() as f32, e.client_y() as f32)
+}
+
 /// O canvas é o mesmo durante toda a vida da página, então estes ouvintes nunca são removidos.
 fn install_listeners(canvas: &HtmlCanvasElement) {
     let on = |name: &str, f: Box<dyn FnMut(web_sys::Event)>| {
@@ -952,27 +1074,47 @@ fn install_listeners(canvas: &HtmlCanvasElement) {
         let _ = canvas.add_event_listener_with_callback(name, cb.as_ref().unchecked_ref());
         cb.forget();
     };
-    let local = |e: &PointerEvent| (e.offset_x() as f32, e.offset_y() as f32);
-
-    let target = canvas.clone();
     on("pointerdown", Box::new(move |e| {
         let Ok(e) = e.dyn_into::<PointerEvent>() else { return };
-        let (x, y) = local(&e);
-        let _ = target.set_pointer_capture(e.pointer_id());
-        with_scene(|s| s.pointer_down(x, y));
+        let local = (e.offset_x() as f32, e.offset_y() as f32);
+        with_scene(|s| s.pointer_down(e.pointer_id(), local, client(&e), e.time_stamp()));
         request_frame();
     }));
-    on("pointermove", Box::new(move |e| {
-        let Ok(e) = e.dyn_into::<PointerEvent>() else { return };
-        let (x, y) = local(&e);
-        with_scene(|s| s.pointer_move(x, y));
+    // Com um dedo no globo a página não rola; no resto da cena ela continua rolando.
+    let target = canvas.clone();
+    on("touchstart", Box::new(move |e| {
+        let Some(touches) = e.dyn_ref::<web_sys::TouchEvent>().map(|t| t.touches()) else { return };
+        let Some(touch) = touches.get(0).filter(|_| touches.length() == 1) else { return };
+        let rect = target.get_bounding_client_rect();
+        let x = touch.client_x() as f32 - rect.left() as f32;
+        let y = touch.client_y() as f32 - rect.top() as f32;
+        if with_scene(|s| s.grip(x, y).is_some()).unwrap_or(false) {
+            e.prevent_default();
+        }
     }));
-    for name in ["pointerup", "pointercancel"] {
-        on(name, Box::new(|_| {
-            with_scene(|s| s.dragging = None);
+
+    // Na janela, e não no canvas: uma mensagem da rede pode redesenhar a tela no meio do gesto.
+    let Some(window) = web_sys::window() else { return };
+    let on_window = |name: &str, f: Box<dyn FnMut(PointerEvent)>| {
+        let cb = Closure::wrap(f);
+        let _ = window.add_event_listener_with_callback(name, cb.as_ref().unchecked_ref());
+        cb.forget();
+    };
+    on_window("pointermove", Box::new(|e| {
+        if with_scene(|s| s.pointer_move(e.pointer_id(), client(&e), e.time_stamp())).unwrap_or(false) {
             request_frame();
-        }));
-    }
+        }
+    }));
+    on_window("pointerup", Box::new(|e| {
+        if with_scene(|s| s.pointer_up(e.pointer_id(), e.time_stamp())).unwrap_or(false) {
+            crate::app::with_app(|app| app.draw_number());
+        }
+        request_frame();
+    }));
+    on_window("pointercancel", Box::new(|e| {
+        with_scene(|s| s.pointer_up(e.pointer_id(), e.time_stamp()));
+        request_frame();
+    }));
 
     // Celulares descartam o contexto WebGL de abas em segundo plano.
     on("webglcontextlost", Box::new(|e| {
@@ -1011,6 +1153,22 @@ fn on_fonts_ready(repaint: impl FnOnce() + 'static) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn throw_speed_survives_sparse_samples_and_ignores_a_stopped_finger() {
+        let gesture = |samples: &[(f64, f32)], up: f64| {
+            let mut d = Drag { pointer: 1, at: (0.0, 0.0), kind: DragKind::Look, trail: vec![(0.0, 0.0)] };
+            samples.iter().for_each(|&(t, y)| d.track(t, y));
+            d.speed(up)
+        };
+        // Tela a 8 quadros por segundo.
+        assert!((gesture(&[(125.0, 60.0), (220.0, 110.0)], 225.0) - 500.0).abs() < 30.0);
+        // Peteleco com um único movimento.
+        assert!((gesture(&[(60.0, -48.0)], 70.0) + 800.0).abs() < 1.0);
+        // Começou devagar e terminou rápido: vale o fim.
+        assert!(gesture(&[(500.0, 10.0), (560.0, 15.0), (620.0, 60.0), (660.0, 100.0)], 665.0) > 500.0);
+        assert_eq!(gesture(&[(60.0, 80.0)], 400.0), 0.0);
+    }
 
     #[test]
     fn nozzle_stays_in_frame_all_the_way_around() {

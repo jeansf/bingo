@@ -1362,6 +1362,7 @@ fn build_caller_panel(app: &App, animate_ball: bool) -> String {
         Some(n) => format!("Saiu {} {}", letter_for(n), n),
         None if app.rail_ball.is_some() && app.is_rolling => "Bola no trilho".to_string(),
         None if app.is_rolling => "Girando o globo".to_string(),
+        None if is_host && scene_mode(app).is_some() => "Gire o globo para sortear".to_string(),
         None => "Globo carregado".to_string(),
     };
     format!(
@@ -1750,7 +1751,7 @@ fn should_ignore_swipe_target(target: Option<web_sys::EventTarget>) -> bool {
     let Ok(el) = target.dyn_into::<Element>() else {
         return false;
     };
-    // Arrastar sobre a cena gira a câmera, não troca de aba.
+    // Arrastar sobre a cena gira o globo ou a câmera, não troca de aba.
     if el.closest("#scene-slot").ok().flatten().is_some() {
         return true;
     }

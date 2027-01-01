@@ -12,7 +12,11 @@ const FRICTION: f32 = 0.35;
 /// Passos com o globo parado até congelar a simulação (2,5s).
 const REST_STEPS: u32 = 300;
 /// Velocidade de cruzeiro do globo, em rad/s; o valor exato fecha voltas inteiras.
-const SPIN_SPEED: f32 = 4.2;
+/// Negativa: a frente sobe e o topo foge de quem olha.
+const SPIN_SPEED: f32 = -4.2;
+/// Limite do giro na mão e do embalo que um sorteio herda dela.
+const HAND_MAX: f32 = 11.0;
+const THROW_MAX: f32 = 7.0;
 const SPIN_UP: f32 = 0.35;
 const BRAKE: f32 = 0.6;
 
@@ -30,6 +34,8 @@ pub struct Ball {
 /// Giro planejado do começo ao fim, para o bico parar sempre para baixo na hora marcada.
 struct Turn {
     from: f32,
+    /// Velocidade que o globo já trazia.
+    initial: f32,
     cruise: f32,
     secs: f32,
     t: f32,
@@ -44,7 +50,7 @@ impl Turn {
         let up = (t / SPIN_UP).min(1.0);
         let brake = ((t - (self.secs - BRAKE)) / BRAKE).max(0.0);
         let time = SPIN_UP * ramp(up) + (t - SPIN_UP).max(0.0) - BRAKE * ramp(brake);
-        self.cruise * time
+        self.initial * SPIN_UP * (up - ramp(up)) + self.cruise * time
     }
 }
 
@@ -54,6 +60,8 @@ pub struct Drum {
     pub angle: f32,
     pub omega: f32,
     turn: Option<Turn>,
+    /// Ângulo pedido pela mão que segura o globo.
+    held: Option<f32>,
     /// Bola a caminho da boca do globo, no fundo.
     pub leaving: Option<u8>,
     acc: f32,
@@ -71,6 +79,7 @@ impl Drum {
             angle: 0.0,
             omega: 0.0,
             turn: None,
+            held: None,
             leaving: None,
             acc: 0.0,
             unspent: 0.0,
@@ -123,7 +132,7 @@ impl Drum {
     }
 
     pub fn is_calm(&self) -> bool {
-        self.turn.is_none() && self.leaving.is_none() && self.omega.abs() < 0.01 && self.rest_steps > REST_STEPS
+        self.is_parked() && self.leaving.is_none() && self.omega.abs() < 0.01 && self.rest_steps > REST_STEPS
     }
 
     /// Assenta as bolas instantaneamente, para a cena já abrir arrumada.
@@ -134,25 +143,62 @@ impl Drum {
     }
 
     /// Gira o globo de modo que ele pare, com o bico para baixo, daqui a `secs`.
+    /// Se ele já vinha girando, segue no mesmo sentido e com o mesmo embalo.
     pub fn turn_for(&mut self, secs: f32) {
         // Quem abre a tela no finzinho do giro já encontra o bico no lugar.
         if secs < SPIN_UP + BRAKE + 0.1 {
             return;
         }
+        let thrown = self.omega.abs() > 1.0;
+        let speed = if thrown {
+            self.omega.signum() * self.omega.abs().clamp(SPIN_SPEED.abs(), THROW_MAX)
+        } else {
+            SPIN_SPEED
+        };
+        self.plan(secs, speed);
+    }
+
+    fn plan(&mut self, secs: f32, speed: f32) {
         let time = secs - (SPIN_UP + BRAKE) * 0.5;
-        let turns = (SPIN_SPEED * time / TAU).round().max(1.0);
+        let carried = self.angle + self.omega * SPIN_UP * 0.5;
+        let stop = ((carried + speed * time) / TAU).round() * TAU;
+        self.held = None;
         self.turn = Some(Turn {
             from: self.angle,
-            cruise: (turns * TAU - self.angle) / time,
+            initial: self.omega,
+            cruise: (stop - carried) / time,
             secs,
             t: 0.0,
         });
         self.rest_steps = 0;
     }
 
+    /// A mão segura o globo onde ele estiver, mesmo girando.
+    pub fn grab(&mut self) {
+        self.turn = None;
+        self.held = Some(self.angle);
+        self.rest_steps = 0;
+    }
+
+    /// A mão andou `delta` radianos; o globo vai atrás.
+    pub fn drag(&mut self, delta: f32) {
+        if let Some(target) = self.held.as_mut() {
+            *target += delta;
+        }
+    }
+
+    /// Solta o globo na velocidade da mão: ele segue no embalo e para com o bico para baixo.
+    pub fn release(&mut self, speed: f32) {
+        if self.held.is_some() {
+            self.omega = speed.clamp(-HAND_MAX, HAND_MAX);
+            let tilt = (self.angle - (self.angle / TAU).round() * TAU).abs();
+            self.plan(1.0 + self.omega.abs() * 0.2 + tilt * 0.35, self.omega * 0.5);
+        }
+    }
+
     /// Parado, com o bico para baixo.
     pub fn is_parked(&self) -> bool {
-        self.turn.is_none()
+        self.turn.is_none() && self.held.is_none()
     }
 
     pub fn advance(&mut self, dt: f32) {
@@ -174,7 +220,11 @@ impl Drum {
 
     fn step(&mut self) {
         self.omega = 0.0;
-        if let Some(turn) = self.turn.as_mut() {
+        if let Some(target) = self.held {
+            let follow = (1.0 - (-self.turn_dt * 30.0).exp()) / self.turn_dt;
+            self.omega = ((target - self.angle) * follow).clamp(-HAND_MAX, HAND_MAX);
+            self.angle += self.omega * self.turn_dt;
+        } else if let Some(turn) = self.turn.as_mut() {
             turn.t += self.turn_dt;
             let angle = turn.from + turn.swept();
             let done = turn.t >= turn.secs;
@@ -290,7 +340,7 @@ impl Drum {
             b.rot = b.rot.spin(b.ang, STEP);
             b.crowd += (contacts[i] as f32 - b.crowd) * 0.08;
         }
-        if self.turn.is_none() {
+        if self.is_parked() {
             self.rest_steps += 1;
         } else {
             self.rest_steps = 0;
@@ -358,7 +408,8 @@ mod tests {
             for i in 0..=steps + 1 {
                 assert!(i < steps - 1 || d.omega.abs() < 0.1, "ainda gira no fim");
                 d.step();
-                fastest = fastest.max(d.omega);
+                assert!(d.omega <= 1e-3, "girou ao contrário");
+                fastest = fastest.max(d.omega.abs());
                 assert!((d.omega - last).abs() < 0.35, "tranco em {secs}s");
                 last = d.omega;
             }
@@ -370,6 +421,53 @@ mod tests {
         d.turn_for(2.0);
         (0..21).for_each(|_| d.advance(0.1));
         assert!(d.is_parked());
+    }
+
+    #[test]
+    fn globe_follows_the_hand_and_still_parks_after_release() {
+        for (speed, secs) in [(6.0f32, 0.4f32), (-9.0, 0.3), (1.2, 1.5), (30.0, 0.5), (-2.0, 1.6)] {
+            let mut d = Drum::new(8);
+            d.set_remaining(&[]);
+            d.grab();
+            for _ in 0..(secs / STEP) as u32 {
+                d.drag(speed * STEP);
+                d.step();
+                assert_contained(&d);
+            }
+            assert!(!d.is_parked() && d.omega * speed > 0.0);
+            let thrown = d.omega;
+            d.release(thrown);
+            let mut steps = 0;
+            let mut last = thrown;
+            while !d.is_parked() {
+                d.step();
+                assert_contained(&d);
+                assert!((d.omega - last).abs() < 0.7, "tranco ao soltar");
+                last = d.omega;
+                steps += 1;
+            }
+            assert!(d.angle == 0.0 && steps as f32 * STEP < 4.6, "{} s", steps as f32 * STEP);
+        }
+    }
+
+    #[test]
+    fn draw_keeps_the_direction_of_the_throw() {
+        for dir in [-1.0f32, 1.0] {
+            let mut d = Drum::new(8);
+            d.grab();
+            for _ in 0..30 {
+                d.drag(dir * 8.0 * STEP);
+                d.step();
+            }
+            d.release(dir * 8.0);
+            d.turn_for(1.8);
+            for _ in 0..(1.8 / STEP) as u32 - 2 {
+                d.step();
+                assert!(d.omega * dir > -1e-3, "mudou de sentido");
+            }
+            (0..4).for_each(|_| d.step());
+            assert!(d.is_parked());
+        }
     }
 
     #[test]
