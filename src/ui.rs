@@ -57,32 +57,6 @@ fn escape_html(input: &str) -> String {
     out
 }
 
-/// Updates only the rolling preview ball elements in-place without rebuilding the DOM,
-/// keeping touch interactions on the Bingo card uninterrupted during the draw animation.
-pub fn patch_rolling_balls(num: u8) {
-    let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
-        return;
-    };
-    let letter = letter_for(num);
-    let color_cls = letter_color_class(letter);
-
-    if let Some(hero) = doc.get_element_by_id("hero-rolling-ball") {
-        hero.set_class_name(&format!("bingo-ball-hero {} is-rolling", color_cls));
-        hero.set_inner_html(&format!(
-            r#"<span class="hero-ball-letter">{}</span><span class="hero-ball-number">{:02}</span>"#,
-            letter, num
-        ));
-    }
-
-    if let Some(banner) = doc.get_element_by_id("banner-rolling-ball") {
-        banner.set_class_name(&format!("rail-active-ball {} is-rolling", color_cls));
-        banner.set_inner_html(&format!(
-            r#"<span class="ball-letter">{}</span><span class="ball-num">{:02}</span>"#,
-            letter, num
-        ));
-    }
-}
-
 pub fn render() {
     let Some(window) = web_sys::window() else {
         return;
@@ -515,12 +489,12 @@ fn build_room_html(app: &App) -> String {
 }
 
 fn build_live_ball_rail(app: &App) -> String {
-    if app.phase != GamePhase::Playing {
+    if app.phase != GamePhase::Playing || app.room_tab == RoomTab::Draw {
         return String::new();
     }
 
     let drawn_count = app.drawn_numbers.len();
-    let recent_slots = build_rail_slots_html(&app.drawn_numbers);
+    let recent_slots = build_rail_slots_html(&app.drawn_numbers, !app.is_rolling);
     let drum_cls = if app.is_rolling {
         "rail-drum-mini active"
     } else {
@@ -538,16 +512,12 @@ fn build_live_ball_rail(app: &App) -> String {
     );
 
     if app.is_rolling {
-        let preview = app.rolling_preview_num.unwrap_or(1);
-        let letter = letter_for(preview);
-        let ball_cls = letter_color_class(letter);
         return format!(
             r#"<div id="ball-rail" class="ball-rail ball-rail-rolling" aria-live="polite">
                 {mini_drum}
                 <div class="rail-track-surface">
-                    <div id="banner-rolling-ball" class="rail-active-ball {ball_cls} is-rolling">
-                        <span class="ball-letter">{letter}</span>
-                        <span class="ball-num">{preview:02}</span>
+                    <div id="banner-rolling-ball" class="rail-active-ball ball-waiting-sm" aria-label="Sorteando bola">
+                        <span class="ball-num">?</span>
                     </div>
                     <div class="rail-history-track">
                         {recent_slots}
@@ -613,10 +583,11 @@ fn build_live_ball_rail(app: &App) -> String {
     }
 }
 
-fn build_rail_slots_html(drawn: &[u8]) -> String {
+fn build_rail_slots_html(drawn: &[u8], skip_latest: bool) -> String {
     let mut out = String::new();
-    let history: Vec<u8> = drawn.iter().rev().skip(1).take(5).copied().collect();
-    for i in 0..5 {
+    let skip = if skip_latest { 1 } else { 0 };
+    let history: Vec<u8> = drawn.iter().rev().skip(skip).take(4).copied().collect();
+    for i in 0..4 {
         if let Some(&num) = history.get(i) {
             let letter = letter_for(num);
             let cls = letter_color_class(letter);
@@ -756,19 +727,63 @@ fn build_card_tab_html(app: &App) -> String {
     )
 }
 
+fn build_globe_cage_balls_html(drawn: &[u8]) -> String {
+    let mut remaining: Vec<u8> = (1u8..=75).filter(|n| !drawn.contains(n)).collect();
+    // Deterministic mixed order so B/I/N/G/O colors are naturally intermingled
+    remaining.sort_by_key(|&n| ((n as u16).wrapping_mul(53).wrapping_add(17)) % 79);
+
+    let mut slots: Vec<(f32, f32)> = Vec::with_capacity(75);
+    let rows: &[(f32, usize, f32)] = &[
+        (88.5, 4, 24.0),
+        (82.6, 6, 42.0),
+        (76.7, 8, 58.0),
+        (70.8, 9, 68.0),
+        (64.9, 10, 74.0),
+        (59.0, 10, 78.0),
+        (53.1, 10, 80.0),
+        (47.2, 10, 79.0),
+        (41.3, 8, 66.0),
+    ];
+    for &(yc, count, span) in rows {
+        for i in 0..count {
+            let frac = if count <= 1 {
+                0.5
+            } else {
+                i as f32 / (count - 1) as f32
+            };
+            let xc = 50.0 + (frac - 0.5) * span;
+            slots.push((xc, yc));
+        }
+    }
+
+    let mut out = String::with_capacity(remaining.len() * 110);
+    for (idx, &num) in remaining.iter().enumerate() {
+        let (xc, yc) = slots.get(idx).copied().unwrap_or((50.0, 50.0));
+        let jx = (((num.wrapping_mul(19) % 7) as f32) - 3.0) * 0.36;
+        let jy = (((num.wrapping_mul(31) % 7) as f32) - 3.0) * 0.36;
+        let left = (xc - 4.9 + jx).clamp(6.0, 84.0);
+        let top = (yc - 4.9 + jy).clamp(8.0, 86.0);
+        let letter = letter_for(num);
+        let color_cls = letter_color_class(letter);
+        let sw = (num as usize + idx) % 12;
+        let delay = ((num as usize * 7) % 18) as f32 * 0.03;
+        let z = 1 + (num % 3);
+        out.push_str(&format!(
+            r#"<span class="cage-ball {color_cls} sw-{sw}" style="left:{left:.1}%;top:{top:.1}%;animation-delay:-{delay:.2}s;z-index:{z};">{num:02}</span>"#
+        ));
+    }
+    out
+}
+
 fn build_globe_drum_html(rolling: bool, hero_ball_html: &str, drawn: &[u8]) -> String {
     let rolling_cls = if rolling { "rolling" } else { "" };
-    let track_tail = build_rail_slots_html(drawn);
+    let cage_balls = build_globe_cage_balls_html(drawn);
+    let track_tail = build_rail_slots_html(drawn, !rolling);
     format!(
         r#"<div class="bingo-globe-drum {rolling_cls}">
             <div class="globe-glass-sphere">
-                <span class="cage-ball cb-1 ball-b">12</span>
-                <span class="cage-ball cb-2 ball-i">24</span>
-                <span class="cage-ball cb-3 ball-n">38</span>
-                <span class="cage-ball cb-4 ball-g">51</span>
-                <span class="cage-ball cb-5 ball-o">67</span>
-                <span class="cage-ball cb-6 ball-i">19</span>
-                <span class="cage-ball cb-7 ball-g">58</span>
+                <div class="globe-cage-spokes" aria-hidden="true"></div>
+                {cage_balls}
                 <div class="globe-highlight" aria-hidden="true"></div>
             </div>
             <div class="globe-exit-chute">
@@ -829,15 +844,10 @@ fn build_draw_tab_html(app: &App) -> String {
     let is_host = app.role == Role::Host;
 
     let hero_ball_html = if app.is_rolling {
-        let p = app.rolling_preview_num.unwrap_or(1);
-        let letter = letter_for(p);
-        let cls = letter_color_class(letter);
-        format!(
-            r#"<div id="hero-rolling-ball" class="bingo-ball-hero {cls} is-rolling">
-                <span class="hero-ball-letter">{letter}</span>
-                <span class="hero-ball-number">{p:02}</span>
-            </div>"#
-        )
+        r#"<div id="hero-rolling-ball" class="bingo-ball-hero ball-waiting" aria-label="Sorteando bola">
+            <span class="hero-ball-waiting-q">?</span>
+        </div>"#
+            .to_string()
     } else {
         match app.current_number {
             Some(num) => {
@@ -859,8 +869,17 @@ fn build_draw_tab_html(app: &App) -> String {
     };
 
     let drum_html = build_globe_drum_html(app.is_rolling, &hero_ball_html, &app.drawn_numbers);
-    let recent_html = build_recent_balls_html(&app.drawn_numbers);
     let drawn_count = app.drawn_numbers.len();
+    let hit_card_btn = if !app.is_rolling {
+        match (app.current_number, app.my_card.as_ref()) {
+            (Some(num), Some(card)) if card.contains_number(num) => {
+                r#"<button id="btn-jump-card" class="rail-hit-chip" title="Ir para cartela">Na cartela</button>"#
+            }
+            _ => "",
+        }
+    } else {
+        ""
+    };
 
     let host_draw_controls = if is_host {
         let draw_disabled = if app.is_rolling { "disabled" } else { "" };
@@ -902,13 +921,13 @@ fn build_draw_tab_html(app: &App) -> String {
         r#"<section class="panel-card caller-panel">
             <div class="caller-top">
                 <span class="section-label">Globo de Sorteio</span>
-                <span class="drawn-counter">{drawn_count} / 75</span>
+                <div class="caller-top-meta">
+                    {hit_card_btn}
+                    <span class="drawn-counter">{drawn_count} / 75</span>
+                </div>
             </div>
             <div class="ball-stage">
                 {drum_html}
-            </div>
-            <div class="recent-strip">
-                <div class="recent-balls">{recent_html}</div>
             </div>
             {host_draw_controls}
         </section>"#
@@ -1198,21 +1217,6 @@ fn build_players_panel(
         </section>"#,
         count = players.len(),
     )
-}
-
-fn build_recent_balls_html(drawn: &[u8]) -> String {
-    if drawn.is_empty() {
-        return r#"<span class="muted-text">Nenhuma bola ainda</span>"#.to_string();
-    }
-    let mut out = String::new();
-    for &num in drawn.iter().rev().take(6) {
-        let letter = letter_for(num);
-        let cls = letter_color_class(letter);
-        out.push_str(&format!(
-            r#"<span class="recent-ball {cls}" title="{letter}-{num:02}">{letter}{num:02}</span>"#
-        ));
-    }
-    out
 }
 
 fn build_caller_board_html(drawn: &[u8]) -> String {

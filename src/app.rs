@@ -143,7 +143,6 @@ pub struct App {
     pub auto_draw_secs: u32, // 0 = manual, 5 or 8 = auto
     pub auto_draw_gen: u64,
     pub is_rolling: bool,
-    pub rolling_preview_num: Option<u8>,
     pub roll_gen: u64,
     pub unseen_card_hit: bool,
     pub last_draw_alert: Option<DrawAlert>,
@@ -218,7 +217,6 @@ pub fn init_app() -> Rc<RefCell<App>> {
         auto_draw_secs: 0,
         auto_draw_gen: 0,
         is_rolling: false,
-        rolling_preview_num: None,
         roll_gen: 0,
         unseen_card_hit: false,
         last_draw_alert: None,
@@ -410,7 +408,6 @@ impl App {
         self.auto_draw_secs = 0;
         self.auto_draw_gen += 1;
         self.is_rolling = false;
-        self.rolling_preview_num = None;
         self.roll_gen += 1;
         self.unseen_card_hit = false;
         self.host_players.clear();
@@ -450,7 +447,6 @@ impl App {
         self.auto_draw_secs = 0;
         self.auto_draw_gen += 1;
         self.is_rolling = false;
-        self.rolling_preview_num = None;
         self.roll_gen += 1;
         self.unseen_card_hit = false;
 
@@ -630,7 +626,6 @@ impl App {
         self.winner = None;
         self.last_draw_alert = None;
         self.is_rolling = false;
-        self.rolling_preview_num = None;
         self.roll_gen += 1;
         self.unseen_card_hit = false;
         self.my_card = Some(BingoCard::generate());
@@ -653,7 +648,6 @@ impl App {
         self.winner = None;
         self.last_draw_alert = None;
         self.is_rolling = false;
-        self.rolling_preview_num = None;
         self.roll_gen += 1;
         self.unseen_card_hit = false;
         self.view = AppView::Room;
@@ -795,7 +789,6 @@ impl App {
         self.player_reconnect_gen += 1;
         self.is_resuming_host = false;
         self.is_rolling = false;
-        self.rolling_preview_num = None;
         self.unseen_card_hit = false;
         self.peer.destroy();
         self.view = AppView::Home;
@@ -884,7 +877,6 @@ impl App {
         self.winner = None;
         self.last_draw_alert = None;
         self.is_rolling = false;
-        self.rolling_preview_num = None;
         self.roll_gen += 1;
         self.unseen_card_hit = false;
         self.room_tab = RoomTab::Draw;
@@ -919,8 +911,6 @@ impl App {
         self.is_rolling = true;
         self.roll_gen += 1;
         let gen = self.roll_gen;
-        let preview = pick_random_undrawn_preview(&self.drawn_numbers, None);
-        self.rolling_preview_num = preview;
 
         let rolling_msg = HostToClient::DrawRolling { duration_ms };
         if let Ok(json) = serde_json::to_string(&rolling_msg) {
@@ -938,7 +928,6 @@ impl App {
             return;
         }
         self.is_rolling = false;
-        self.rolling_preview_num = None;
         self.drawn_numbers.push(num);
         self.current_number = Some(num);
         self.sync_host_self_record();
@@ -992,7 +981,6 @@ impl App {
         self.auto_draw_secs = 0;
         self.roll_gen += 1;
         self.is_rolling = false;
-        self.rolling_preview_num = None;
         self.unseen_card_hit = false;
         self.phase = GamePhase::Lobby;
         self.drawn_numbers.clear();
@@ -1132,7 +1120,6 @@ impl App {
         self.auto_draw_secs = 0;
         self.roll_gen += 1;
         self.is_rolling = false;
-        self.rolling_preview_num = None;
         self.unseen_card_hit = false;
         self.phase = GamePhase::Finished;
         self.winner = Some(WinnerInfo {
@@ -1457,7 +1444,6 @@ fn handle_client_incoming_message(raw: &str) {
                 app.apply_public_state(state);
                 app.last_draw_alert = None;
                 app.is_rolling = false;
-                app.rolling_preview_num = None;
                 app.roll_gen += 1;
                 app.unseen_card_hit = false;
                 app.room_tab = RoomTab::Card;
@@ -1472,8 +1458,6 @@ fn handle_client_incoming_message(raw: &str) {
                 app.is_rolling = true;
                 app.roll_gen += 1;
                 let gen = app.roll_gen;
-                app.rolling_preview_num =
-                    pick_random_undrawn_preview(&app.drawn_numbers, app.rolling_preview_num);
                 audio::play_tick_sound(app.muted, 0.0);
                 schedule_roll_step(gen, 0, duration_ms, None);
             }
@@ -1483,7 +1467,6 @@ fn handle_client_incoming_message(raw: &str) {
             } => {
                 app.roll_gen += 1;
                 app.is_rolling = false;
-                app.rolling_preview_num = None;
                 app.drawn_numbers = drawn_numbers;
                 app.current_number = Some(number);
                 app.on_number_drawn_feedback(number);
@@ -1493,7 +1476,6 @@ fn handle_client_incoming_message(raw: &str) {
                 app.last_draw_alert = None;
                 app.roll_gen += 1;
                 app.is_rolling = false;
-                app.rolling_preview_num = None;
                 app.unseen_card_hit = false;
                 app.my_card = Some(BingoCard::generate());
                 app.persist_player_session(true);
@@ -1508,7 +1490,6 @@ fn handle_client_incoming_message(raw: &str) {
                 app.apply_public_state(state);
                 app.roll_gen += 1;
                 app.is_rolling = false;
-                app.rolling_preview_num = None;
                 audio::play_bingo_fanfare(app.muted);
                 audio::launch_confetti();
                 if let Some(w) = app.winner.as_ref() {
@@ -1556,26 +1537,15 @@ fn schedule_player_reconnect(gen: u64, attempt: u8) {
     });
 }
 
-fn pick_random_undrawn_preview(drawn: &[u8], prev: Option<u8>) -> Option<u8> {
-    let mut pool: Vec<u8> = (1u8..=75)
-        .filter(|n| !drawn.contains(n) && Some(*n) != prev)
-        .collect();
-    if pool.is_empty() {
-        return draw_next_number(drawn);
-    }
-    let idx = ((js_sys::Math::random() * (pool.len() as f64)).floor() as usize).min(pool.len() - 1);
-    Some(pool.swap_remove(idx))
-}
-
 fn schedule_roll_step(gen: u64, elapsed_ms: u32, total_ms: u32, target_num: Option<u8>) {
     let progress = (elapsed_ms as f32 / total_ms.max(1) as f32).clamp(0.0, 1.0);
-    // Decelerate from 75ms to 165ms for dramatic suspense near the end
-    let step_ms = (75.0 + progress * progress * 95.0).round() as u32;
+    // Decelerate from 85ms to 175ms for realistic cage-tumbling rhythm
+    let step_ms = (85.0 + progress * progress * 90.0).round() as u32;
     let next_elapsed = elapsed_ms + step_ms;
 
     schedule_timeout(step_ms as i32, move || {
         enum Action {
-            Continue(Option<u8>),
+            Continue,
             FinishHost(u8),
             Stop,
         }
@@ -1588,20 +1558,14 @@ fn schedule_roll_step(gen: u64, elapsed_ms: u32, total_ms: u32, target_num: Opti
                 if let Some(num) = target_num {
                     return Action::FinishHost(num);
                 }
-                // Client waits for authoritative NumberDrawn, just keep ticking gently if needed
             }
-            let preview = pick_random_undrawn_preview(&app.drawn_numbers, app.rolling_preview_num);
-            app.rolling_preview_num = preview;
             audio::play_tick_sound(app.muted, progress);
-            Action::Continue(preview)
+            Action::Continue
         })
         .unwrap_or(Action::Stop);
 
         match action {
-            Action::Continue(preview) => {
-                if let Some(n) = preview {
-                    crate::ui::patch_rolling_balls(n);
-                }
+            Action::Continue => {
                 schedule_roll_step(gen, next_elapsed, total_ms, target_num);
             }
             Action::FinishHost(num) => {
