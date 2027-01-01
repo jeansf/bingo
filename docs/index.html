@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,600;9..144,700&family=JetBrains+Mono:wght@600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css?v=23921c8723fc" />
+  <link rel="stylesheet" href="./styles.css?v=2d0a51bd2030" />
 </head>
 <body>
   <canvas id="confetti-canvas" aria-hidden="true"></canvas>
@@ -24,8 +24,8 @@
 
   <script src="./vendor/peerjs.min.js"></script>
   <script type="module">
-    import init from './pkg/bingo_wasm.js?v=23921c8723fc';
-    init({ module_or_path: './pkg/bingo_wasm_bg.wasm?v=23921c8723fc' }).catch((err) => {
+    import init from './pkg/bingo_wasm.js?v=2d0a51bd2030';
+    init({ module_or_path: './pkg/bingo_wasm_bg.wasm?v=2d0a51bd2030' }).catch((err) => {
       const root = document.getElementById('app-root');
       if (root) {
         root.innerHTML = `<div class="boot-error"><h2>Erro ao carregar WebAssembly</h2><p>${String(err)}</p></div>`;

@@ -507,6 +507,22 @@ fn build_room_html(app: &App, animate_ball: bool) -> String {
         )
     };
 
+    let reconnect_banner = if !app.connected_to_host {
+        let msg = if is_host {
+            "Reconectando sinal da sala..."
+        } else {
+            "Reconectando à sala... sua cartela está salva"
+        };
+        format!(
+            r#"<div id="reconnect-banner" class="reconnect-bar" role="status">
+                <span>{msg}</span>
+                <button id="btn-manual-reconnect" class="btn btn-primary btn-xs">Reconectar</button>
+            </div>"#
+        )
+    } else {
+        String::new()
+    };
+
     format!(
         r#"<div class="page-shell room-shell">
             <header class="room-topbar">
@@ -527,6 +543,7 @@ fn build_room_html(app: &App, animate_ball: bool) -> String {
                 </div>
             </header>
 
+            {reconnect_banner}
             {notif_prompt}
             {ball_rail}
             {body}
@@ -1679,6 +1696,10 @@ fn bind_room_events(doc: &Document, phase: GamePhase, has_card: bool) {
 
     add_listener(doc, "btn-dismiss-notif", "click", |_| {
         with_app(|app| app.dismiss_notif_prompt());
+    });
+
+    add_listener(doc, "btn-manual-reconnect", "click", |_| {
+        with_app(|app| app.manual_reconnect());
     });
 
     add_listener(doc, "btn-tab-draw", "click", |_| {

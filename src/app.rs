@@ -179,10 +179,14 @@ pub fn init_app() -> Rc<RefCell<App>> {
             .as_ref()
             .map(|h| h.auto_rejoin)
             .unwrap_or(false);
-    let auto_player = if !auto_host && url_room.is_empty() {
+    let auto_player = if !auto_host {
         saved_player
             .as_ref()
-            .filter(|p| p.auto_rejoin)
+            .filter(|p| {
+                p.auto_rejoin
+                    && !p.player_name.trim().is_empty()
+                    && (url_room.is_empty() || p.room_code == url_room)
+            })
             .cloned()
     } else {
         None
@@ -633,13 +637,7 @@ impl App {
             self.ensure_host_signaling();
         } else if self.role == Role::Player && self.view == AppView::Room && !self.connected_to_host
         {
-            if !self.peer.is_active() {
-                self.start_player_peer(true);
-            } else {
-                self.peer.reconnect_if_disconnected();
-                let host_peer_id = room_code_to_peer_id(&self.room_code);
-                self.connect_player_to_host(&host_peer_id, true);
-            }
+            self.manual_reconnect();
         }
     }
 
@@ -677,6 +675,7 @@ impl App {
                     app.rebuild_public_players();
                     app.persist_host_session(true);
                     if !already_in_room {
+                        schedule_host_watchdog(retry_gen);
                         if resuming {
                             app.push_toast(
                                 "success",
@@ -828,9 +827,10 @@ impl App {
         self.connected_to_host = false;
         self.role = Role::Player;
         self.room_tab = RoomTab::Card;
-        self.room_code = clean_code;
+        self.room_code = clean_code.clone();
         self.join_retry_gen += 1;
         self.join_retry_count = 0;
+        self.player_reconnect_gen += 1;
         self.drawn_numbers.clear();
         self.current_number = None;
         self.winner = None;
@@ -838,7 +838,11 @@ impl App {
         self.is_rolling = false;
         self.roll_gen += 1;
         self.unseen_card_hit = false;
-        self.my_card = Some(BingoCard::generate());
+
+        let preserved_card = load_player_session()
+            .filter(|p| p.room_code == clean_code)
+            .and_then(|p| p.my_card);
+        self.my_card = preserved_card.or_else(|| Some(BingoCard::generate()));
         render_now();
 
         self.start_player_peer(false);
@@ -855,6 +859,8 @@ impl App {
         self.my_card = ps.my_card.or_else(|| Some(BingoCard::generate()));
         self.join_retry_gen += 1;
         self.join_retry_count = 0;
+        self.player_reconnect_gen += 1;
+        let rgen = self.player_reconnect_gen;
         self.drawn_numbers.clear();
         self.current_number = None;
         self.winner = None;
@@ -866,11 +872,33 @@ impl App {
         render_now();
 
         self.start_player_peer(true);
+        schedule_player_reconnect(rgen, 0);
+    }
+
+    pub fn manual_reconnect(&mut self) {
+        if self.role == Role::Host && self.view == AppView::Room {
+            self.ensure_host_signaling();
+            return;
+        }
+        if self.role != Role::Player || self.view != AppView::Room {
+            return;
+        }
+        self.connected_to_host = false;
+        self.connecting = true;
+        self.player_reconnect_gen += 1;
+        let gen = self.player_reconnect_gen;
+        if !self.peer.is_active() || self.peer.is_disconnected() {
+            self.start_player_peer(true);
+        } else {
+            let host_peer_id = room_code_to_peer_id(&self.room_code);
+            self.connect_player_to_host(&host_peer_id, true);
+        }
+        schedule_player_reconnect(gen, 0);
+        render_now();
     }
 
     fn start_player_peer(&mut self, resuming: bool) {
         let target_host_peer = room_code_to_peer_id(&self.room_code);
-        self.player_reconnect_gen += 1;
         let jgen = self.join_retry_gen;
 
         if !resuming {
@@ -890,7 +918,6 @@ impl App {
                         ));
                         app.peer.destroy();
                         app.role = Role::None;
-                        clear_player_session();
                         timed_out = true;
                     }
                 });
@@ -950,10 +977,14 @@ impl App {
                         app.home_error = Some(friendly);
                         app.peer.destroy();
                         app.role = Role::None;
-                        clear_player_session();
-                    } else if err_type != "peer-unavailable" {
+                    } else if app.view == AppView::Room && app.role == Role::Player {
                         app.connecting = false;
-                        app.push_toast("error", "Erro de conexão", err_msg);
+                        if err_type != "peer-unavailable"
+                            && err_type != "network"
+                            && err_type != "disconnected"
+                        {
+                            app.push_toast("error", "Erro de conexão", err_msg);
+                        }
                     }
                 });
 
@@ -984,9 +1015,10 @@ impl App {
         if let Err(e) = res {
             self.connecting = false;
             self.join_retry_gen += 1;
-            self.role = Role::None;
-            self.view = AppView::Home;
-            self.home_error = Some(e);
+            if self.view == AppView::Home {
+                self.role = Role::None;
+                self.home_error = Some(e);
+            }
             render_now();
         }
     }
@@ -1043,15 +1075,21 @@ impl App {
                             if was_connected {
                                 app.push_toast(
                                     "warning",
-                                    "Dono da sala desconectou",
-                                    "Seus números continuam salvos. Reconectando automaticamente...",
+                                    "Conexão perdida",
+                                    "Sua cartela continua salva. Reconectando automaticamente...",
                                 );
                             }
                             schedule_player_reconnect(gen, 0);
                         });
                         render_now();
                     },
-                    |_, _err| {},
+                    |_, _err| {
+                        with_app(|app| {
+                            if app.role == Role::Player && app.view == AppView::Room {
+                                app.connecting = false;
+                            }
+                        });
+                    },
                 );
             }
             Err(e) => {
@@ -1607,6 +1645,16 @@ impl App {
         self.current_number = state.current_number;
         self.players = state.players;
         self.winner = state.winner;
+        if self.phase == GamePhase::Lobby && self.drawn_numbers.is_empty() {
+            if let Some(card) = self.my_card.as_mut() {
+                if card.marked_count() > 1 {
+                    for i in 0..25 {
+                        card.marked[i] = i == 12;
+                    }
+                    self.persist_player_session(true);
+                }
+            }
+        }
     }
 }
 
@@ -1631,14 +1679,22 @@ fn handle_host_incoming_message(peer_key: &str, raw: &str) {
                 } else {
                     name.trim().to_string()
                 };
-                // Remove stale disconnected record with the same name when a player reconnects after refresh
-                app.host_players.retain(|k, v| {
-                    k == peer_key
-                        || v.is_host
-                        || v.connected
-                        || v.name.to_lowercase() != clean_name.to_lowercase()
-                });
-                let is_returning = app.host_players.contains_key(peer_key);
+                // Remove any previous record/connection with the same name when a player reconnects
+                let stale_keys: Vec<String> = app
+                    .host_players
+                    .iter()
+                    .filter(|(k, v)| {
+                        k.as_str() != peer_key
+                            && !v.is_host
+                            && v.name.to_lowercase() == clean_name.to_lowercase()
+                    })
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for old_k in &stale_keys {
+                    app.host_players.remove(old_k);
+                    app.peer.remove_connection(old_k);
+                }
+                let is_returning = app.host_players.contains_key(peer_key) || !stale_keys.is_empty();
                 app.host_players.insert(
                     peer_key.to_string(),
                     HostPlayerRecord {
@@ -1798,6 +1854,33 @@ fn handle_client_incoming_message(raw: &str) {
     render_now();
 }
 
+fn schedule_host_watchdog(gen: u64) {
+    schedule_timeout(10_000, move || {
+        let keep_watching = with_app(|app| {
+            if app.role != Role::Host || app.view != AppView::Room || app.host_retry_gen != gen {
+                return false;
+            }
+            if !is_document_hidden() {
+                if !app.peer.is_active() {
+                    app.is_resuming_host = true;
+                    app.start_host_peer(true);
+                    return false;
+                } else if app.peer.is_disconnected() {
+                    app.connected_to_host = false;
+                    app.peer.reconnect_if_disconnected();
+                    render_now();
+                }
+            }
+            true
+        })
+        .unwrap_or(false);
+
+        if keep_watching {
+            schedule_host_watchdog(gen);
+        }
+    });
+}
+
 fn schedule_host_signaling_reconnect(gen: u64, attempt: u8) {
     if attempt >= 20 {
         return;
@@ -1828,10 +1911,11 @@ fn schedule_host_signaling_reconnect(gen: u64, attempt: u8) {
 }
 
 fn schedule_player_reconnect(gen: u64, attempt: u8) {
-    if attempt >= 30 {
+    if attempt >= 60 {
         return;
     }
-    schedule_timeout(2500, move || {
+    let delay = if attempt < 15 { 2000 } else { 4000 };
+    schedule_timeout(delay, move || {
         let should_retry = with_app(|app| {
             if app.role != Role::Player
                 || app.view != AppView::Room
@@ -1844,7 +1928,10 @@ fn schedule_player_reconnect(gen: u64, attempt: u8) {
                 app.start_player_peer(true);
                 return true;
             }
-            app.peer.reconnect_if_disconnected();
+            if app.peer.is_disconnected() {
+                app.peer.reconnect_if_disconnected();
+                return true;
+            }
             let host_peer_id = room_code_to_peer_id(&app.room_code);
             app.connect_player_to_host(&host_peer_id, true);
             true
