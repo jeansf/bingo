@@ -1236,8 +1236,8 @@ fn build_players_panel(
                         <strong>{name}{me_tag}</strong>
                         {host_tag}
                     </div>
-                    {progress}
                 </div>
+                {progress}
             </li>"#,
             initial = escape_html(&initial),
             name = escape_html(&p.name),
