@@ -153,7 +153,8 @@ void main() {
   if (uPass == 1) {
     float edge = pow(1.0 - ndv, 2.6);
     vec3 refl = studio(R, 0.0);
-    float shine = smoothstep(1.4, 3.0, refl.r) * 0.55;
+    // Brilho que se desfaz nas bordas: sobre a mesa escura um disco nítido parecia um objeto.
+    float shine = pow(smoothstep(0.80, 1.0, dot(R, normalize(vec3(-0.5, 0.72, 0.55)))), 1.6) * 0.42;
     float a = clamp(0.03 + edge * 0.34 + shine, 0.0, 0.9);
     vec3 tint = mix(vec3(0.93, 0.97, 1.0), refl, 0.5);
     outColor = vec4(pow(min(tint, vec3(1.0)), vec3(1.0 / 2.2)) * a, a);

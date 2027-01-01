@@ -9,15 +9,8 @@ pub enum BingoMode {
 impl BingoMode {
     pub fn label(&self) -> &'static str {
         match self {
-            BingoMode::LineOrDiagonal => "Linha, Coluna ou Diagonal",
-            BingoMode::FullCard => "Cartela Cheia",
-        }
-    }
-
-    pub fn short_label(&self) -> &'static str {
-        match self {
-            BingoMode::LineOrDiagonal => "Quina (Linha/Diagonal)",
-            BingoMode::FullCard => "Cartela Cheia",
+            BingoMode::LineOrDiagonal => "Linha, coluna ou diagonal",
+            BingoMode::FullCard => "Cartela cheia",
         }
     }
 }
@@ -245,6 +238,33 @@ impl BingoCard {
         }
     }
 
+    /// Casas que, sozinhas, fecham a vitória ("estar pela boa"). Vazio se faltar mais de uma.
+    pub fn one_away_cells(&self, drawn_numbers: &[u8], mode: BingoMode) -> Vec<usize> {
+        let missing_one = |line: &[usize]| {
+            let mut missing = line
+                .iter()
+                .copied()
+                .filter(|&i| !self.is_valid_marked(i, drawn_numbers));
+            missing.next().filter(|_| missing.next().is_none())
+        };
+        let mut cells: Vec<usize> = match mode {
+            BingoMode::FullCard => missing_one(&(0..25).collect::<Vec<_>>()).into_iter().collect(),
+            BingoMode::LineOrDiagonal => (0..5)
+                .flat_map(|n| {
+                    [
+                        [0, 1, 2, 3, 4].map(|k| n * 5 + k),
+                        [0, 1, 2, 3, 4].map(|k| k * 5 + n),
+                    ]
+                })
+                .chain([[0, 6, 12, 18, 24], [4, 8, 12, 16, 20]])
+                .filter_map(|line| missing_one(&line))
+                .collect(),
+        };
+        cells.sort_unstable();
+        cells.dedup();
+        cells
+    }
+
     /// Returns how many more valid marks are needed for the closest line/full card.
     pub fn remaining_to_win(&self, drawn_numbers: &[u8], mode: BingoMode) -> usize {
         match mode {
@@ -352,6 +372,24 @@ mod tests {
         assert!(card.retain_drawn(&[b]));
         assert!(!card.marked[0] && card.marked[1] && card.marked[12]);
         assert!(!card.retain_drawn(&[b]));
+    }
+
+    #[test]
+    fn one_away_cells_point_to_the_missing_number() {
+        let mut card = BingoCard::generate();
+        let all: Vec<u8> = card.numbers.iter().copied().filter(|&n| n != 0).collect();
+        assert!(card.one_away_cells(&all, BingoMode::LineOrDiagonal).is_empty());
+        // Linha do meio (com o centro livre) e coluna N, cada uma a um número de fechar.
+        for i in [10, 11, 13, 2, 7, 17] {
+            card.toggle_cell(i, &all).unwrap();
+        }
+        assert_eq!(card.one_away_cells(&all, BingoMode::LineOrDiagonal), vec![14, 22]);
+        assert_eq!(card.remaining_to_win(&all, BingoMode::LineOrDiagonal), 1);
+        assert!(card.one_away_cells(&all, BingoMode::FullCard).is_empty());
+        for i in (0..25).filter(|&i| i != 12 && i != 20) {
+            card.marked[i] = true;
+        }
+        assert_eq!(card.one_away_cells(&all, BingoMode::FullCard), vec![20]);
     }
 
     #[test]

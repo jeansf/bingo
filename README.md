@@ -7,8 +7,11 @@ Jogo de Bingo multiplayer P2P em tempo real rodando diretamente no navegador com
 - **Salas em tempo real via PeerJS**: crie uma sala com código curto ou link direto (`?sala=CODIGO`) sem precisar de servidor próprio.
 - **Dono da Sala (Apresentador) + Jogador**: o dono da sala sorteia os números (manual ou automático a cada 5s / 8s) e também pode pegar uma cartela para jogar junto.
 - **Notificações instantâneas**: ao sortear um número, todos os jogadores recebem banner animado, aviso sonoro sintetizado em Web Audio API (com destaque se o número está na cartela) e opção de notificação do navegador.
-- **Cena 3D em WebGL2, sem bibliotecas**: globo de sorteio com física das 75 bolas, bola sorteada que desce a rampa até a bandeja, bola 3D na aba Cartela, troféu na vitória e fichas que caem na cartela. Arraste para girar a câmera.
-- **Marcação manual validada**: o jogador clica para carimbar sua cartela; o motor em WebAssembly impede marcar números que ainda não foram sorteados e valida o Bingo (Linha/Coluna/Diagonal ou Cartela Cheia).
+- **Cena 3D em WebGL2, sem bibliotecas**: globo de sorteio com física das 75 bolas, bola sorteada que desce a rampa até a bandeja, bola 3D na aba Cartela, troféu na vitória e marcadores que caem na cartela. Arraste para girar a câmera.
+- **Mesa completa no computador**: a partir de 1024 px, globo, cartela, painel e jogadores ficam lado a lado. No celular são abas ao alcance do polegar, e a cartela encolhe para o botão BINGO! nunca depender de rolagem.
+- **Marcador à escolha**: ficha, carimbo ou feijão, guardado no aparelho (`src/marker.rs`).
+- **"Pela boa"**: quando falta um número, a casa fica destacada e a lista de jogadores mostra quem está mais perto.
+- **Marcação manual validada**: o jogador clica para marcar sua cartela; o motor em WebAssembly impede marcar números que ainda não foram sorteados e valida o Bingo (Linha/Coluna/Diagonal ou Cartela Cheia).
 - **Convite fácil**: QR code gerado localmente, link direto e compartilhamento nativo do celular.
 - **100% WebAssembly**: lógica do jogo, geração de cartelas, protocolo P2P, áudio, física, renderização 3D e interface DOM rodam no módulo `.wasm`.
 

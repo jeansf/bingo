@@ -2,6 +2,7 @@ mod app;
 mod audio;
 mod bingo;
 mod link;
+mod marker;
 mod peer;
 mod platform;
 mod protocol;

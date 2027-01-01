@@ -49,6 +49,26 @@ pub fn prefers_reduced_motion() -> bool {
         .unwrap_or(false)
 }
 
+/// Largura a partir da qual globo, cartela e jogadores cabem lado a lado, sem abas.
+fn wide_query() -> Option<web_sys::MediaQueryList> {
+    web_sys::window()?.match_media("(min-width: 1024px)").ok()?
+}
+
+pub fn is_wide() -> bool {
+    wide_query().is_some_and(|m| m.matches())
+}
+
+/// Chama `f` quando a janela cruza a largura de [`is_wide`]. Vale pela vida da página.
+pub fn on_wide_change(f: impl FnMut() + 'static) {
+    if let Some(query) = wide_query() {
+        let cb = Closure::wrap(Box::new(f) as Box<dyn FnMut()>);
+        query.set_onchange(Some(cb.as_ref().unchecked_ref()));
+        cb.forget();
+        // Sem referência o navegador pode coletar o objeto e parar de avisar.
+        std::mem::forget(query);
+    }
+}
+
 /// Mantém a tela acesa durante a partida: celular que apaga a tela congela a aba e derruba o P2P.
 /// O navegador solta a trava sozinho quando a aba é escondida, então pedimos de novo ao voltar.
 pub fn keep_screen_awake() {

@@ -9,6 +9,7 @@ use crate::audio;
 use crate::bingo::{
     draw_next_number, generate_room_code, letter_for, BingoCard, BingoMode, GamePhase,
 };
+use crate::marker::Marker;
 use crate::link::{Link, LinkAction, FREEZE_GAP_MS};
 use crate::peer::{connection_peer_id, room_code_to_peer_id, PeerBridge};
 use crate::platform;
@@ -174,6 +175,7 @@ pub struct App {
     pub is_rolling: bool,
     pub roll_gen: u64,
     pub unseen_card_hit: bool,
+    pub marker: Marker,
     pub last_draw_alert: Option<DrawAlert>,
     pub invalid_cell_idx: Option<usize>,
     /// Casa recém-marcada, consumida pelo próximo render para soltar a ficha só uma vez.
@@ -264,6 +266,7 @@ pub fn init_app() -> Rc<RefCell<App>> {
         is_rolling: false,
         roll_gen: 0,
         unseen_card_hit: false,
+        marker: Marker::load(),
         last_draw_alert: None,
         invalid_cell_idx: None,
         fresh_mark: std::cell::Cell::new(None),
@@ -324,6 +327,8 @@ fn install_lifecycle_listeners() {
         let _ = window.add_event_listener_with_callback(evt, cb.as_ref().unchecked_ref());
         cb.forget();
     }
+
+    platform::on_wide_change(render_now);
 
     let offline_cb = Closure::wrap(Box::new(render_now) as Box<dyn FnMut()>);
     let _ = window.add_event_listener_with_callback("offline", offline_cb.as_ref().unchecked_ref());
@@ -463,18 +468,42 @@ impl App {
         self.set_home_tab(next);
     }
 
-    fn room_tab_order(&self) -> [RoomTab; 3] {
-        if self.role == Role::Host {
-            [RoomTab::Draw, RoomTab::Card, RoomTab::Players]
-        } else {
-            [RoomTab::Card, RoomTab::Draw, RoomTab::Players]
+    /// Abas na ordem em que aparecem. Antes da partida o jogador não tem bolas para ver.
+    pub fn room_tabs(&self) -> &'static [RoomTab] {
+        match (self.role, self.phase) {
+            (Role::Host, _) => &[RoomTab::Draw, RoomTab::Card, RoomTab::Players],
+            (_, GamePhase::Lobby) => &[RoomTab::Card, RoomTab::Players],
+            _ => &[RoomTab::Card, RoomTab::Draw, RoomTab::Players],
         }
     }
 
+    /// Aba visível: a escolhida, ou a primeira se ela não existir nesta fase.
+    pub fn current_tab(&self) -> RoomTab {
+        let tabs = self.room_tabs();
+        if tabs.contains(&self.room_tab) {
+            self.room_tab
+        } else {
+            tabs[0]
+        }
+    }
+
+    /// A cartela está à vista agora? Em telas largas ela nunca sai da mesa.
+    fn card_visible(&self) -> bool {
+        self.current_tab() == RoomTab::Card || platform::is_wide()
+    }
+
+    pub fn set_marker(&mut self, marker: Marker) {
+        self.marker = marker;
+        marker.save();
+        audio::play_mark_sound(self.muted, true);
+        render_now();
+    }
+
     pub fn set_room_tab(&mut self, tab: RoomTab) {
-        if self.room_tab != tab {
-            let order = self.room_tab_order();
-            let old_idx = order.iter().position(|&t| t == self.room_tab).unwrap_or(0);
+        let current = self.current_tab();
+        if current != tab {
+            let order = self.room_tabs();
+            let old_idx = order.iter().position(|&t| t == current).unwrap_or(0);
             let new_idx = order.iter().position(|&t| t == tab).unwrap_or(0);
             let dir = if new_idx > old_idx {
                 SlideDir::FromRight
@@ -494,8 +523,9 @@ impl App {
         if self.phase == GamePhase::Finished {
             return;
         }
-        let order = self.room_tab_order();
-        let idx = order.iter().position(|&t| t == self.room_tab).unwrap_or(0) as i32;
+        let order = self.room_tabs();
+        let current = self.current_tab();
+        let idx = order.iter().position(|&t| t == current).unwrap_or(0) as i32;
         let next_idx = idx + delta;
         if next_idx < 0 || next_idx >= order.len() as i32 {
             return;
@@ -1199,7 +1229,7 @@ impl App {
                 (n, 0) => format!("{n} bola(s) sincronizada(s); nenhuma na sua cartela."),
                 (n, c) => format!("{n} bola(s) sincronizada(s), {c} na sua cartela. Confira!"),
             };
-            if on_card > 0 && self.room_tab != RoomTab::Card {
+            if on_card > 0 && !self.card_visible() {
                 self.unseen_card_hit = true;
             }
             self.push_toast("success", "Reconectado!", body);
@@ -1273,7 +1303,7 @@ impl App {
             self.push_toast(
                 "success",
                 "Cartela garantida!",
-                "Acesse a aba Cartela para acompanhar e marcar.",
+                "Agora é só marcar os números sorteados.",
             );
         }
         self.sync_host_self_record();
@@ -1336,7 +1366,6 @@ impl App {
             state: self.build_public_state(),
         });
         self.persist_host_session(true);
-        self.push_toast("success", "Partida iniciada!", "Sorteie a primeira bola.");
         render_now();
     }
 
@@ -1446,7 +1475,7 @@ impl App {
             state: self.build_public_state(),
         });
         self.persist_host_session(true);
-        self.push_toast("info", "Nova rodada", "Cartelas renovadas no lobby. Pronto para iniciar!");
+        self.push_toast("info", "Nova rodada", "Todo mundo recebeu uma cartela nova.");
         render_now();
     }
 
@@ -1459,7 +1488,7 @@ impl App {
                 self.push_toast(
                     "info",
                     "Aguarde o início",
-                    "A partida ainda não começou. Você pode trocar sua cartela no lobby.",
+                    "Enquanto isso, você pode trocar de cartela.",
                 );
             }
             return;
@@ -1573,11 +1602,6 @@ impl App {
         self.persist_host_session(true);
         audio::play_bingo_fanfare(self.muted);
         audio::launch_confetti();
-        self.push_toast(
-            "success",
-            "BINGO!",
-            format!("{} venceu com {}!", player_name, pattern_label),
-        );
     }
 
     fn persist_host_session(&mut self, auto_rejoin: bool) {
@@ -1638,7 +1662,7 @@ impl App {
             .map(|c| c.contains_number(num))
             .unwrap_or(false);
 
-        if on_my_card && self.room_tab != RoomTab::Card {
+        if on_my_card && !self.card_visible() {
             self.unseen_card_hit = true;
         }
 
@@ -1966,8 +1990,11 @@ fn handle_client_incoming_message(raw: &str) {
                 app.persist_player_session(true);
                 app.push_toast(
                     "success",
-                    "O jogo começou!",
-                    format!("Modo: {}. Sua cartela está pronta!", app.mode.label()),
+                    "Começou!",
+                    match app.mode {
+                        BingoMode::LineOrDiagonal => "Feche uma linha, coluna ou diagonal.",
+                        BingoMode::FullCard => "Marque a cartela inteira.",
+                    },
                 );
             }
             HostToClient::DrawRolling { duration_ms } => {
@@ -1999,7 +2026,7 @@ fn handle_client_incoming_message(raw: &str) {
                 app.push_toast(
                     "info",
                     "Nova rodada!",
-                    "Você recebeu uma nova cartela. Aguarde o início.",
+                    "Você recebeu uma cartela nova.",
                 );
             }
             HostToClient::BingoApproved { state } => {
@@ -2008,13 +2035,6 @@ fn handle_client_incoming_message(raw: &str) {
                 app.is_rolling = false;
                 audio::play_bingo_fanfare(app.muted);
                 audio::launch_confetti();
-                if let Some(w) = app.winner.as_ref() {
-                    app.push_toast(
-                        "success",
-                        "BINGO!",
-                        format!("{} venceu ({})!", w.player_name, w.pattern_label),
-                    );
-                }
             }
             HostToClient::BingoRejected { reason } => {
                 audio::play_invalid_sound(app.muted);
