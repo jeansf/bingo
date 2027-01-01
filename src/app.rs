@@ -149,6 +149,8 @@ pub struct App {
     pub unseen_card_hit: bool,
     pub last_draw_alert: Option<DrawAlert>,
     pub invalid_cell_idx: Option<usize>,
+    pub notif_prompt_dismissed: bool,
+    pub notif_request_in_flight: bool,
     pub toasts: Vec<ToastMessage>,
     pub next_toast_id: u64,
 
@@ -226,6 +228,8 @@ pub fn init_app() -> Rc<RefCell<App>> {
         unseen_card_hit: false,
         last_draw_alert: None,
         invalid_cell_idx: None,
+        notif_prompt_dismissed: false,
+        notif_request_in_flight: false,
         toasts: Vec::new(),
         next_toast_id: 1,
         peer: PeerBridge::new(),
@@ -441,6 +445,89 @@ impl App {
         self.set_room_tab(order[next_idx as usize]);
     }
 
+    pub fn prompt_notifications(&mut self) {
+        match audio::notification_permission_state() {
+            "granted" => {
+                self.notif_prompt_dismissed = true;
+                self.notif_request_in_flight = false;
+                self.push_toast(
+                    "success",
+                    "Notificações ativas!",
+                    "Você receberá alertas sempre que um número for sorteado.",
+                );
+                render_now();
+            }
+            "denied" => {
+                self.notif_prompt_dismissed = true;
+                self.push_toast(
+                    "warning",
+                    "Notificações bloqueadas",
+                    "Para receber alertas, libere as notificações deste site nas configurações do navegador.",
+                );
+            }
+            "unsupported" => {
+                self.notif_prompt_dismissed = true;
+                self.push_toast(
+                    "info",
+                    "Notificações indisponíveis",
+                    "Este navegador não suporta notificações em segundo plano.",
+                );
+                render_now();
+            }
+            _ => {
+                if self.notif_request_in_flight {
+                    return;
+                }
+                self.notif_request_in_flight = true;
+                audio::request_notification_permission_with(|granted| {
+                    with_app(|app| {
+                        app.notif_request_in_flight = false;
+                        app.notif_prompt_dismissed = true;
+                        if granted {
+                            app.push_toast(
+                                "success",
+                                "Notificações ativadas!",
+                                "Você será avisado quando sair um número.",
+                            );
+                        } else {
+                            app.push_toast(
+                                "info",
+                                "Notificações não ativadas",
+                                "Você ainda pode acompanhar os números direto na tela.",
+                            );
+                        }
+                    });
+                    render_now();
+                });
+            }
+        }
+    }
+
+    pub fn dismiss_notif_prompt(&mut self) {
+        self.notif_prompt_dismissed = true;
+        render_now();
+    }
+
+    fn maybe_prompt_notifications_on_enter(&mut self) {
+        if audio::notification_permission_state() == "default" && !self.notif_request_in_flight {
+            self.notif_request_in_flight = true;
+            audio::request_notification_permission_with(|granted| {
+                with_app(|app| {
+                    app.notif_request_in_flight = false;
+                    if granted {
+                        app.notif_prompt_dismissed = true;
+                        app.push_toast(
+                            "success",
+                            "Notificações ativadas!",
+                            "Você será avisado quando sair um número.",
+                        );
+                    }
+                });
+                render_now();
+            });
+        }
+    }
+
     pub fn create_room(&mut self) {
         let name = self.my_name.trim().to_string();
         if name.is_empty() {
@@ -449,6 +536,7 @@ impl App {
             return;
         }
         save_name(&name);
+        self.maybe_prompt_notifications_on_enter();
         self.home_error = None;
         self.connecting = true;
         self.is_resuming_host = false;
@@ -734,6 +822,7 @@ impl App {
         }
 
         save_name(&name);
+        self.maybe_prompt_notifications_on_enter();
         self.home_error = None;
         self.connecting = true;
         self.connected_to_host = false;

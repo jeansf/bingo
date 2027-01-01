@@ -456,10 +456,32 @@ fn build_room_html(app: &App, animate_ball: bool) -> String {
     let mute_icon = if app.muted { icon_sound_off() } else { icon_sound_on() };
     let mute_title = if app.muted { "Ativar som" } else { "Silenciar som" };
     let mute_cls = if app.muted { "btn-ghost" } else { "btn-soft" };
-    let notif_btn = if !audio::is_notification_granted() {
+    let notif_state = audio::notification_permission_state();
+    let notif_btn = if notif_state == "default" || notif_state == "denied" {
         format!(
-            r#"<button id="btn-enable-notif" class="icon-btn btn-ghost" title="Ativar alertas" aria-label="Ativar alertas">{}</button>"#,
+            r#"<button id="btn-enable-notif" class="icon-btn btn-ghost" title="Ativar notificações" aria-label="Ativar notificações">{}</button>"#,
             icon_bell()
+        )
+    } else {
+        String::new()
+    };
+
+    let notif_prompt = if notif_state == "default"
+        && !app.notif_prompt_dismissed
+        && !app.notif_request_in_flight
+    {
+        format!(
+            r#"<div id="notif-prompt-banner" class="notif-prompt-bar" role="region" aria-label="Permissão de notificações">
+                <div class="notif-prompt-text">
+                    {bell_ic}
+                    <span>Ative as notificações para receber aviso quando sair um número</span>
+                </div>
+                <div class="notif-prompt-actions">
+                    <button id="btn-allow-notif" class="btn btn-primary btn-xs">Permitir</button>
+                    <button id="btn-dismiss-notif" class="micro-icon-btn" title="Agora não" aria-label="Dispensar">×</button>
+                </div>
+            </div>"#,
+            bell_ic = icon_bell()
         )
     } else {
         String::new()
@@ -505,6 +527,7 @@ fn build_room_html(app: &App, animate_ball: bool) -> String {
                 </div>
             </header>
 
+            {notif_prompt}
             {ball_rail}
             {body}
         </div>"#,
@@ -1647,14 +1670,15 @@ fn bind_room_events(doc: &Document, phase: GamePhase, has_card: bool) {
     });
 
     add_listener(doc, "btn-enable-notif", "click", |_| {
-        audio::request_notification_permission();
-        with_app(|app| {
-            app.push_toast(
-                "info",
-                "Permissão solicitada",
-                "Autorize notificações no navegador para receber alertas em outras abas.",
-            );
-        });
+        with_app(|app| app.prompt_notifications());
+    });
+
+    add_listener(doc, "btn-allow-notif", "click", |_| {
+        with_app(|app| app.prompt_notifications());
+    });
+
+    add_listener(doc, "btn-dismiss-notif", "click", |_| {
+        with_app(|app| app.dismiss_notif_prompt());
     });
 
     add_listener(doc, "btn-tab-draw", "click", |_| {

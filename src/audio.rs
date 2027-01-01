@@ -114,14 +114,45 @@ pub fn play_bingo_fanfare(muted: bool) {
     }
 }
 
-pub fn request_notification_permission() {
+pub fn is_notification_supported() -> bool {
+    let Some(window) = web_sys::window() else {
+        return false;
+    };
+    js_sys::Reflect::has(&window, &JsValue::from_str("Notification")).unwrap_or(false)
+}
+
+pub fn notification_permission_state() -> &'static str {
+    if !is_notification_supported() {
+        return "unsupported";
+    }
+    match Notification::permission() {
+        NotificationPermission::Granted => "granted",
+        NotificationPermission::Denied => "denied",
+        _ => "default",
+    }
+}
+
+pub fn request_notification_permission_with<F: FnOnce(bool) + 'static>(on_done: F) {
+    if !is_notification_supported() {
+        on_done(false);
+        return;
+    }
     if let Ok(promise) = Notification::request_permission() {
-        let _ = promise;
+        let mut opt = Some(on_done);
+        let cb = Closure::wrap(Box::new(move |_val: JsValue| {
+            if let Some(f) = opt.take() {
+                f(is_notification_granted());
+            }
+        }) as Box<dyn FnMut(JsValue)>);
+        let _ = promise.then(&cb);
+        cb.forget();
+    } else {
+        on_done(is_notification_granted());
     }
 }
 
 pub fn is_notification_granted() -> bool {
-    Notification::permission() == NotificationPermission::Granted
+    is_notification_supported() && Notification::permission() == NotificationPermission::Granted
 }
 
 pub fn send_browser_notification(title: &str, body: &str) {

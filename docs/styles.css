@@ -654,6 +654,41 @@ select,
   box-shadow: 0 0 0 3px hsla(40, 92%, 46%, 0.2);
 }
 
+.notif-prompt-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  background: linear-gradient(135deg, hsl(156, 52%, 95%), hsl(42, 70%, 95%));
+  border: 1px solid hsla(158, 68%, 34%, 0.28);
+  border-radius: 14px;
+  padding: 8px 10px;
+  margin-bottom: 10px;
+  box-shadow: var(--shadow-sm);
+}
+
+.notif-prompt-text {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.notif-prompt-text svg {
+  flex-shrink: 0;
+  color: var(--emerald);
+}
+
+.notif-prompt-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
 /* ---------- Game-Native Ball Rail ---------- */
 .ball-rail {
   display: flex;
