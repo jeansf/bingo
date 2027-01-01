@@ -69,6 +69,14 @@ pub fn play_draw_sound(muted: bool, on_my_card: bool) {
     }
 }
 
+pub fn play_tick_sound(muted: bool, progress: f32) {
+    if muted {
+        return;
+    }
+    let freq = 320.0 + progress.clamp(0.0, 1.0) * 180.0;
+    play_tone(freq, 0.0, 0.045, 0.055, OscillatorType::Triangle);
+}
+
 pub fn play_mark_sound(muted: bool, marked: bool) {
     if muted {
         return;

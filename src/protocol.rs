@@ -68,6 +68,9 @@ pub enum HostToClient {
     GameStarted {
         state: PublicRoomState,
     },
+    DrawRolling {
+        duration_ms: u32,
+    },
     NumberDrawn {
         number: u8,
         drawn_numbers: Vec<u8>,

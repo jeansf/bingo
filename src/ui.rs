@@ -5,7 +5,7 @@ use web_sys::{Document, Element, Event, HtmlElement, HtmlInputElement, HtmlSelec
 
 use crate::app::{
     copy_text_to_clipboard, render_now, share_url_for_room, with_app, with_app_ref, App, AppView,
-    Role,
+    HomeTab, Role, RoomTab,
 };
 use crate::audio;
 use crate::bingo::{letter_color_class, letter_for, BingoCard, BingoMode, GamePhase};
@@ -45,6 +45,32 @@ fn escape_html(input: &str) -> String {
         }
     }
     out
+}
+
+/// Updates only the rolling preview ball elements in-place without rebuilding the DOM,
+/// keeping touch interactions on the Bingo card uninterrupted during the draw animation.
+pub fn patch_rolling_balls(num: u8) {
+    let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+        return;
+    };
+    let letter = letter_for(num);
+    let color_cls = letter_color_class(letter);
+
+    if let Some(hero) = doc.get_element_by_id("hero-rolling-ball") {
+        hero.set_class_name(&format!("bingo-ball-hero {} is-rolling", color_cls));
+        hero.set_inner_html(&format!(
+            r#"<span class="hero-ball-letter">{}</span><span class="hero-ball-number">{:02}</span>"#,
+            letter, num
+        ));
+    }
+
+    if let Some(banner) = doc.get_element_by_id("banner-rolling-ball") {
+        banner.set_class_name(&format!("draw-alert-ball {} is-rolling", color_cls));
+        banner.set_inner_html(&format!(
+            r#"<span class="ball-letter">{}</span><span class="ball-num">{:02}</span>"#,
+            letter, num
+        ));
+    }
 }
 
 pub fn render() {
@@ -114,7 +140,7 @@ fn build_home_html(app: &App) -> String {
     let invite_banner = if has_invite {
         format!(
             r#"<div class="invite-banner">
-                <span>Convite detectado para a sala <strong>{}</strong>. Digite seu nome e clique em <strong>Entrar na Sala</strong>.</span>
+                <span>Convite para a sala <strong>{}</strong>. Digite seu nome e entre!</span>
             </div>"#,
             code_esc
         )
@@ -157,6 +183,11 @@ fn build_home_html(app: &App) -> String {
         ""
     };
 
+    let tab_join_active = if app.home_tab == HomeTab::Join { "active" } else { "" };
+    let tab_create_active = if app.home_tab == HomeTab::Create { "active" } else { "" };
+    let join_mobile_cls = if app.home_tab == HomeTab::Join { "mobile-show" } else { "mobile-hide" };
+    let create_mobile_cls = if app.home_tab == HomeTab::Create { "mobile-show" } else { "mobile-hide" };
+
     format!(
         r#"<div class="page-shell home-shell">
             <header class="hero-header">
@@ -171,20 +202,48 @@ fn build_home_html(app: &App) -> String {
                     <h1>Bingo ao Vivo</h1>
                 </div>
                 <p class="hero-subtitle">
-                    Salas multiplayer em tempo real direto no navegador — 100% WebAssembly &amp; PeerJS.
-                    Crie uma sala, sorteie os números e jogue com amigos.
+                    Salas multiplayer em tempo real direto do celular ou PC — 100% WebAssembly &amp; PeerJS.
                 </p>
             </header>
 
             {invite_banner}
             {error_banner}
 
+            <div class="mobile-home-tabs" role="tablist">
+                <button id="btn-home-tab-join" class="home-tab-btn {tab_join_active}" role="tab">Entrar na Sala</button>
+                <button id="btn-home-tab-create" class="home-tab-btn {tab_create_active}" role="tab">Criar Sala</button>
+            </div>
+
             <main class="home-grid">
-                <section class="panel-card host-entry-card" aria-labelledby="create-title">
+                <section class="panel-card player-entry-card {join_highlight} {join_mobile_cls}" aria-labelledby="join-title">
+                    <div class="panel-head">
+                        <span class="role-tag role-tag-player">Jogador</span>
+                        <h2 id="join-title">Entrar em uma Sala</h2>
+                        <p>Receba os números sorteados ao vivo e marque sua cartela.</p>
+                    </div>
+
+                    <div class="form-stack">
+                        <label class="field-group" for="input-join-name">
+                            <span>Seu nome</span>
+                            <input id="input-join-name" type="text" maxlength="24" placeholder="Ex: Carlos" value="{name_esc}" autocomplete="name" />
+                        </label>
+
+                        <label class="field-group" for="input-room-code">
+                            <span>Código da sala</span>
+                            <input id="input-room-code" class="code-input" type="text" maxlength="10" placeholder="EX: 7K9M2P" value="{code_esc}" autocomplete="off" />
+                        </label>
+
+                        <button id="btn-join-room" class="btn btn-accent btn-lg" {disabled_attr}>
+                            {connecting_label_join}
+                        </button>
+                    </div>
+                </section>
+
+                <section class="panel-card host-entry-card {create_mobile_cls}" aria-labelledby="create-title">
                     <div class="panel-head">
                         <span class="role-tag role-tag-host">Dono do Jogo</span>
                         <h2 id="create-title">Criar Nova Sala</h2>
-                        <p>Você comanda o globo de sorteio e pode pegar uma cartela para jogar junto.</p>
+                        <p>Comande o globo de sorteio e jogue junto com sua própria cartela.</p>
                     </div>
 
                     <div class="form-stack">
@@ -211,36 +270,12 @@ fn build_home_html(app: &App) -> String {
                         </button>
                     </div>
                 </section>
-
-                <section class="panel-card player-entry-card {join_highlight}" aria-labelledby="join-title">
-                    <div class="panel-head">
-                        <span class="role-tag role-tag-player">Jogador</span>
-                        <h2 id="join-title">Entrar em uma Sala</h2>
-                        <p>Receba alertas dos números sorteados em tempo real e marque sua cartela.</p>
-                    </div>
-
-                    <div class="form-stack">
-                        <label class="field-group" for="input-join-name">
-                            <span>Seu nome</span>
-                            <input id="input-join-name" type="text" maxlength="24" placeholder="Ex: Carlos" value="{name_esc}" autocomplete="name" />
-                        </label>
-
-                        <label class="field-group" for="input-room-code">
-                            <span>Código da sala</span>
-                            <input id="input-room-code" class="code-input" type="text" maxlength="10" placeholder="EX: 7K9M2P" value="{code_esc}" autocomplete="off" />
-                        </label>
-
-                        <button id="btn-join-room" class="btn btn-accent btn-lg" {disabled_attr}>
-                            {connecting_label_join}
-                        </button>
-                    </div>
-                </section>
             </main>
 
             <footer class="home-footer">
-                <span>Motor lógico, validação e áudio executando em Rust WebAssembly</span>
+                <span>Rust WebAssembly</span>
                 <span>•</span>
-                <span>Conexão P2P WebRTC via PeerJS</span>
+                <span>PeerJS P2P</span>
             </footer>
         </div>"#,
         join_highlight = if has_invite { "card-highlighted" } else { "" }
@@ -250,30 +285,42 @@ fn build_home_html(app: &App) -> String {
 fn build_room_html(app: &App) -> String {
     let is_host = app.role == Role::Host;
     let role_badge = if is_host {
-        r#"<span class="role-tag role-tag-host">Dono da Sala</span>"#
+        r#"<span class="role-tag role-tag-host">Dono</span>"#
     } else {
         r#"<span class="role-tag role-tag-player">Jogador</span>"#
     };
 
-    let conn_status = if app.connected_to_host {
-        r#"<span class="status-pill status-online"><span class="status-dot"></span>Conectado</span>"#
+    let conn_dot = if app.connected_to_host {
+        r#"<span class="conn-chip conn-online" title="Conectado"><span class="status-dot"></span><span class="conn-label">Online</span></span>"#
     } else {
-        r#"<span class="status-pill status-offline"><span class="status-dot"></span>Reconectando</span>"#
+        r#"<span class="conn-chip conn-offline" title="Reconectando"><span class="status-dot"></span><span class="conn-label">Reconectando</span></span>"#
     };
 
-    let mute_label = if app.muted { "Som: Mudo" } else { "Som: Ativo" };
+    let mute_icon = if app.muted { "Mudo" } else { "Som" };
+    let mute_cls = if app.muted { "btn-ghost" } else { "btn-soft" };
     let notif_btn = if !audio::is_notification_granted() {
-        r#"<button id="btn-enable-notif" class="btn btn-ghost btn-sm" title="Receber aviso mesmo em outra aba">Ativar Alertas</button>"#
+        r#"<button id="btn-enable-notif" class="btn btn-ghost btn-xs" title="Receber aviso em outra aba">Alertas</button>"#
     } else {
         ""
     };
 
-    let draw_banner = build_draw_alert_banner(app);
+    let live_strip = build_live_draw_strip(app);
 
-    let main_content = match app.phase {
-        GamePhase::Lobby => build_lobby_html(app),
-        GamePhase::Playing => build_playing_html(app),
-        GamePhase::Finished => build_finished_html(app),
+    let body = if app.phase == GamePhase::Finished {
+        build_finished_html(app)
+    } else {
+        let tabs_bar = build_room_tabs_html(app);
+        let tab_content = match app.room_tab {
+            RoomTab::Card => build_card_tab_html(app),
+            RoomTab::Draw => build_draw_tab_html(app),
+            RoomTab::Players => build_players_panel(&app.players, &app.my_id, app.phase),
+        };
+        format!(
+            r#"{tabs_bar}
+            <div class="room-tab-stage">
+                {tab_content}
+            </div>"#
+        )
     };
 
     format!(
@@ -284,50 +331,95 @@ fn build_room_html(app: &App) -> String {
                         <span class="room-code-label">SALA</span>
                         <strong class="room-code-value" id="display-room-code">{code}</strong>
                     </div>
-                    <button id="btn-copy-link" class="btn btn-soft btn-sm">Copiar Link</button>
-                    <button id="btn-copy-code" class="btn btn-ghost btn-sm">Copiar Código</button>
+                    <button id="btn-copy-link" class="btn btn-soft btn-xs" title="Copiar link de convite">Convidar</button>
+                    <button id="btn-copy-code" class="btn btn-ghost btn-xs hide-xs" title="Copiar código">Código</button>
                     {role_badge}
-                    {conn_status}
+                    {conn_dot}
                 </div>
 
                 <div class="topbar-right">
-                    <span class="mode-chip">{mode}</span>
                     {notif_btn}
-                    <button id="btn-toggle-mute" class="btn btn-ghost btn-sm">{mute_label}</button>
-                    <button id="btn-leave-room" class="btn btn-danger-soft btn-sm">Sair</button>
+                    <button id="btn-toggle-mute" class="btn {mute_cls} btn-xs">{mute_icon}</button>
+                    <button id="btn-leave-room" class="btn btn-danger-soft btn-xs">Sair</button>
                 </div>
             </header>
 
-            {draw_banner}
-
-            {main_content}
+            {live_strip}
+            {body}
         </div>"#,
         code = escape_html(&app.room_code),
-        mode = app.mode.short_label(),
     )
 }
 
-fn build_draw_alert_banner(app: &App) -> String {
+fn build_live_draw_strip(app: &App) -> String {
     if app.phase != GamePhase::Playing {
         return String::new();
     }
+
+    if app.is_rolling {
+        let preview = app.rolling_preview_num.unwrap_or(1);
+        let letter = letter_for(preview);
+        let ball_cls = letter_color_class(letter);
+        return format!(
+            r#"<div id="draw-notification" class="draw-alert draw-alert-rolling" role="region" aria-live="polite">
+                <div id="banner-rolling-ball" class="draw-alert-ball {ball_cls} is-rolling">
+                    <span class="ball-letter">{letter}</span>
+                    <span class="ball-num">{preview:02}</span>
+                </div>
+                <div class="draw-alert-copy">
+                    <div class="draw-alert-kicker">Globo girando</div>
+                    <div class="draw-alert-text">Sorteando próximo número...</div>
+                </div>
+            </div>"#
+        );
+    }
+
     let Some(alert) = app.last_draw_alert.as_ref() else {
-        return String::new();
+        let msg = if app.role == Role::Host {
+            if app.room_tab == RoomTab::Card {
+                r#"Abra a aba <strong>Sorteio</strong> para sortear a 1ª bola."#.to_string()
+            } else {
+                r#"Toque em <strong>Sortear Número</strong> para começar."#.to_string()
+            }
+        } else {
+            format!(
+                "Aguardando <strong>{}</strong> sortear o 1º número...",
+                escape_html(&app.host_name)
+            )
+        };
+        return format!(
+            r#"<div id="draw-notification" class="draw-alert draw-alert-idle" role="region" aria-live="polite">
+                <div class="draw-alert-ball ball-empty-sm">
+                    <span class="ball-num">--</span>
+                </div>
+                <div class="draw-alert-copy">
+                    <div class="draw-alert-kicker">Partida em andamento</div>
+                    <div class="draw-alert-text">{msg}</div>
+                </div>
+            </div>"#
+        );
     };
 
     let (status_class, msg) = if !alert.has_card {
         (
             "draw-alert-neutral",
             format!(
-                "Bola <strong>{}-{:02}</strong> sorteada e enviada aos jogadores.",
-                alert.letter, alert.number
+                "Bola <strong>{}-{:02}</strong> sorteada ({}/75).",
+                alert.letter,
+                alert.number,
+                app.drawn_numbers.len()
             ),
         )
     } else if alert.on_my_card {
+        let extra = if app.role == Role::Host && app.room_tab != RoomTab::Card {
+            r#" <button id="btn-jump-card" class="inline-jump-btn">Marcar agora</button>"#
+        } else {
+            " Toque para marcar!"
+        };
         (
             "draw-alert-hit",
             format!(
-                "Você tem <strong>{}-{:02}</strong> na sua cartela! Clique no número para marcar.",
+                "Você tem <strong>{}-{:02}</strong> na cartela!{extra}",
                 alert.letter, alert.number
             ),
         )
@@ -335,22 +427,26 @@ fn build_draw_alert_banner(app: &App) -> String {
         (
             "draw-alert-miss",
             format!(
-                "Número <strong>{}-{:02}</strong> sorteado — não está na sua cartela.",
+                "Saiu <strong>{}-{:02}</strong> — não está na sua cartela.",
                 alert.letter, alert.number
             ),
         )
     };
 
     let ball_cls = letter_color_class(alert.letter);
+    let recent_mini = build_recent_mini_html(&app.drawn_numbers);
 
     format!(
         r#"<div id="draw-notification" class="draw-alert {status_class}" data-seq="{seq}" role="region" aria-live="polite">
-            <div class="draw-alert-ball {ball_cls}">
+            <div id="banner-rolling-ball" class="draw-alert-ball {ball_cls}">
                 <span class="ball-letter">{letter}</span>
                 <span class="ball-num">{num:02}</span>
             </div>
             <div class="draw-alert-copy">
-                <div class="draw-alert-kicker">Novo número sorteado</div>
+                <div class="draw-alert-top">
+                    <span class="draw-alert-kicker">Sorteado agora</span>
+                    <div class="recent-mini-row">{recent_mini}</div>
+                </div>
                 <div class="draw-alert-text">{msg}</div>
             </div>
         </div>"#,
@@ -360,113 +456,230 @@ fn build_draw_alert_banner(app: &App) -> String {
     )
 }
 
-fn build_lobby_html(app: &App) -> String {
+fn build_room_tabs_html(app: &App) -> String {
     let is_host = app.role == Role::Host;
+    let active_card = if app.room_tab == RoomTab::Card { "active" } else { "" };
+    let active_draw = if app.room_tab == RoomTab::Draw { "active" } else { "" };
+    let active_players = if app.room_tab == RoomTab::Players { "active" } else { "" };
 
-    let host_controls = if is_host {
-        let sel_line = if app.mode == BingoMode::LineOrDiagonal {
-            "selected"
-        } else {
-            ""
-        };
-        let sel_full = if app.mode == BingoMode::FullCard {
-            "selected"
-        } else {
-            ""
-        };
-        let toggle_card_label = if app.my_card.is_some() {
-            "Remover Minha Cartela (Só Sortear)"
-        } else {
-            "Pegar Cartela para Jogar"
-        };
+    let player_count = app.players.len();
+    let drawn_count = app.drawn_numbers.len();
 
+    let hit_badge = if app.unseen_card_hit {
+        r#"<span class="tab-dot-alert" aria-label="Número sorteado na sua cartela"></span>"#
+    } else {
+        ""
+    };
+
+    let card_pill = match app.my_card.as_ref() {
+        Some(c) if app.phase == GamePhase::Playing => {
+            format!(r#"<span class="tab-pill">{}/25</span>"#, c.marked_count())
+        }
+        Some(_) => String::new(),
+        None => r#"<span class="tab-pill">Pegar</span>"#.to_string(),
+    };
+
+    if is_host {
         format!(
-            r#"<section class="panel-card lobby-control-card">
-                <h2>Preparar Partida</h2>
-                <p class="muted-text">Compartilhe o código <strong>{code}</strong> ou envie o link para seus amigos entrarem.</p>
-
-                <div class="lobby-actions-grid">
-                    <label class="field-group" for="select-lobby-mode">
-                        <span>Regra da rodada</span>
-                        <select id="select-lobby-mode">
-                            <option value="line" {sel_line}>Linha, Coluna ou Diagonal</option>
-                            <option value="full" {sel_full}>Cartela Cheia</option>
-                        </select>
-                    </label>
-
-                    <div class="lobby-btn-row">
-                        <button id="btn-start-game" class="btn btn-primary btn-lg">Iniciar Partida</button>
-                        <button id="btn-toggle-host-card" class="btn btn-soft">{toggle_card_label}</button>
-                    </div>
-                </div>
-            </section>"#,
-            code = escape_html(&app.room_code),
+            r#"<nav class="room-tabs" role="tablist" aria-label="Seções da sala">
+                <button id="btn-tab-draw" class="room-tab-btn {active_draw}" role="tab">
+                    <span>Sorteio</span>
+                    <span class="tab-pill">{drawn_count}/75</span>
+                </button>
+                <button id="btn-tab-card" class="room-tab-btn {active_card}" role="tab">
+                    <span>Cartela</span>
+                    {card_pill}
+                    {hit_badge}
+                </button>
+                <button id="btn-tab-players" class="room-tab-btn {active_players}" role="tab">
+                    <span>Jogadores</span>
+                    <span class="tab-pill">{player_count}</span>
+                </button>
+            </nav>"#
         )
     } else {
         format!(
-            r#"<section class="panel-card lobby-control-card">
-                <h2>Aguardando início</h2>
-                <p class="muted-text">
-                    <strong>{host}</strong> está preparando a sala. Assim que iniciar, os números sorteados aparecerão aqui com notificação.
-                </p>
-                <div class="rule-callout">
-                    Regra escolhida: <strong>{rule}</strong>
-                </div>
-            </section>"#,
-            host = escape_html(&app.host_name),
-            rule = app.mode.label(),
+            r#"<nav class="room-tabs" role="tablist" aria-label="Seções da sala">
+                <button id="btn-tab-card" class="room-tab-btn {active_card}" role="tab">
+                    <span>Cartela</span>
+                    {card_pill}
+                </button>
+                <button id="btn-tab-draw" class="room-tab-btn {active_draw}" role="tab">
+                    <span>Bolas</span>
+                    <span class="tab-pill">{drawn_count}/75</span>
+                </button>
+                <button id="btn-tab-players" class="room-tab-btn {active_players}" role="tab">
+                    <span>Jogadores</span>
+                    <span class="tab-pill">{player_count}</span>
+                </button>
+            </nav>"#
         )
+    }
+}
+
+fn build_card_tab_html(app: &App) -> String {
+    let lobby_banner = if app.phase == GamePhase::Lobby {
+        if app.role == Role::Host {
+            r#"<div class="compact-status-bar">
+                <span>Partida ainda no lobby.</span>
+                <button id="btn-go-start" class="btn btn-primary btn-xs">Ir para Iniciar</button>
+            </div>"#
+                .to_string()
+        } else {
+            format!(
+                r#"<div class="compact-status-bar">
+                    <span>Aguardando <strong>{}</strong> iniciar • Regra: <strong>{}</strong></span>
+                </div>"#,
+                escape_html(&app.host_name),
+                app.mode.short_label()
+            )
+        }
+    } else {
+        String::new()
     };
 
-    let card_section = match app.my_card.as_ref() {
-        Some(card) => build_card_panel(card, &app.drawn_numbers, app.mode, GamePhase::Lobby, None, None),
+    let card_body = match app.my_card.as_ref() {
+        Some(card) => build_card_panel(
+            card,
+            &app.drawn_numbers,
+            app.mode,
+            app.phase,
+            app.current_number,
+            app.invalid_cell_idx,
+        ),
         None => r#"<section class="panel-card spectator-card">
-            <h3>Modo Apresentador</h3>
-            <p class="muted-text">Você está comandando o sorteio sem cartela. Se quiser participar também, clique em <strong>Pegar Cartela para Jogar</strong>.</p>
+            <h3>Você está só apresentando</h3>
+            <p class="muted-text">Quer entrar na disputa também? Pegue uma cartela agora e marque os números enquanto sorteia!</p>
+            <button id="btn-toggle-host-card" class="btn btn-primary btn-lg">Pegar Cartela para Jogar</button>
         </section>"#
             .to_string(),
     };
 
-    let players_section = build_players_panel(&app.players, &app.my_id, app.phase);
+    let host_remove_btn = if app.role == Role::Host && app.phase == GamePhase::Lobby && app.my_card.is_some() {
+        r#"<div class="below-card-link">
+            <button id="btn-toggle-host-card" class="btn btn-ghost btn-sm">Remover Minha Cartela (Só Sortear)</button>
+        </div>"#
+    } else {
+        ""
+    };
 
     format!(
-        r#"<div class="room-lobby-layout">
-            <div class="lobby-main-col">
-                {host_controls}
-                {card_section}
-            </div>
-            <aside class="lobby-side-col">
-                {players_section}
-            </aside>
+        r#"<div class="card-focus-wrap">
+            {lobby_banner}
+            {card_body}
+            {host_remove_btn}
         </div>"#
     )
 }
 
-fn build_playing_html(app: &App) -> String {
+fn build_draw_tab_html(app: &App) -> String {
+    if app.phase == GamePhase::Lobby {
+        if app.role == Role::Host {
+            let sel_line = if app.mode == BingoMode::LineOrDiagonal {
+                "selected"
+            } else {
+                ""
+            };
+            let sel_full = if app.mode == BingoMode::FullCard {
+                "selected"
+            } else {
+                ""
+            };
+            let toggle_card_label = if app.my_card.is_some() {
+                "Remover Minha Cartela"
+            } else {
+                "Pegar Cartela para Jogar"
+            };
+            return format!(
+                r#"<div class="draw-tab-grid">
+                    <section class="panel-card lobby-control-card">
+                        <h2>Preparar Partida</h2>
+                        <p class="muted-text">Convide jogadores com o código <strong>{code}</strong> ou botão <strong>Convidar</strong> acima.</p>
+
+                        <div class="lobby-actions-grid">
+                            <label class="field-group" for="select-lobby-mode">
+                                <span>Regra da rodada</span>
+                                <select id="select-lobby-mode">
+                                    <option value="line" {sel_line}>Linha, Coluna ou Diagonal</option>
+                                    <option value="full" {sel_full}>Cartela Cheia</option>
+                                </select>
+                            </label>
+
+                            <button id="btn-start-game" class="btn btn-primary btn-xl btn-full">Iniciar Partida</button>
+                            <button id="btn-toggle-host-card" class="btn btn-soft btn-full">{toggle_card_label}</button>
+                        </div>
+                    </section>
+                    {players}
+                </div>"#,
+                code = escape_html(&app.room_code),
+                players = build_players_panel(&app.players, &app.my_id, app.phase),
+            );
+        } else {
+            return format!(
+                r#"<div class="draw-tab-single">
+                    <section class="panel-card">
+                        <h3>Painel de Bolas (1–75)</h3>
+                        <p class="muted-text">A partida ainda não começou. Volte para a aba <strong>Minha Cartela</strong> para trocar seus números antes do início.</p>
+                        {board}
+                    </section>
+                </div>"#,
+                board = build_caller_board_html(&app.drawn_numbers)
+            );
+        }
+    }
+
+    // GamePhase::Playing
     let is_host = app.role == Role::Host;
 
-    let current_ball_html = match app.current_number {
-        Some(num) => {
-            let letter = letter_for(num);
-            let cls = letter_color_class(letter);
+    let (hero_ball_html, globe_ring_cls) = if app.is_rolling {
+        let p = app.rolling_preview_num.unwrap_or(1);
+        let letter = letter_for(p);
+        let cls = letter_color_class(letter);
+        (
             format!(
-                r#"<div class="bingo-ball-hero {cls}">
+                r#"<div id="hero-rolling-ball" class="bingo-ball-hero {cls} is-rolling">
                     <span class="hero-ball-letter">{letter}</span>
-                    <span class="hero-ball-number">{num:02}</span>
-                </div>"#,
-            )
+                    <span class="hero-ball-number">{p:02}</span>
+                </div>"#
+            ),
+            "globe-ring rolling",
+        )
+    } else {
+        match app.current_number {
+            Some(num) => {
+                let letter = letter_for(num);
+                let cls = letter_color_class(letter);
+                (
+                    format!(
+                        r#"<div id="hero-rolling-ball" class="bingo-ball-hero {cls}">
+                            <span class="hero-ball-letter">{letter}</span>
+                            <span class="hero-ball-number">{num:02}</span>
+                        </div>"#
+                    ),
+                    "globe-ring",
+                )
+            }
+            None => (
+                r#"<div id="hero-rolling-ball" class="bingo-ball-hero ball-empty">
+                    <span class="hero-ball-letter">?</span>
+                    <span class="hero-ball-number">--</span>
+                </div>"#
+                    .to_string(),
+                "globe-ring",
+            ),
         }
-        None => r#"<div class="bingo-ball-hero ball-empty">
-            <span class="hero-ball-letter">?</span>
-            <span class="hero-ball-number">--</span>
-        </div>"#
-            .to_string(),
     };
 
     let recent_html = build_recent_balls_html(&app.drawn_numbers);
     let drawn_count = app.drawn_numbers.len();
 
     let host_draw_controls = if is_host {
+        let draw_disabled = if app.is_rolling { "disabled" } else { "" };
+        let draw_label = if app.is_rolling {
+            "Sorteando..."
+        } else {
+            "Sortear Número"
+        };
         let host_grab_card = if app.my_card.is_none() {
             r#"<button id="btn-toggle-host-card" class="btn btn-soft btn-full">Pegar Cartela para Jogar</button>"#
         } else {
@@ -478,11 +691,11 @@ fn build_playing_html(app: &App) -> String {
 
         format!(
             r#"<div class="host-draw-box">
-                <button id="btn-draw-number" class="btn btn-primary btn-xl btn-full">
-                    Sortear Número
+                <button id="btn-draw-number" class="btn btn-primary btn-xl btn-full" {draw_disabled}>
+                    {draw_label}
                 </button>
                 <div class="auto-draw-row">
-                    <span class="auto-label">Sorteio automático:</span>
+                    <span class="auto-label">Automático:</span>
                     <div class="segmented-group">
                         <button id="btn-auto-0" class="seg-btn {auto_0}">Manual</button>
                         <button id="btn-auto-5" class="seg-btn {auto_5}">5s</button>
@@ -492,22 +705,6 @@ fn build_playing_html(app: &App) -> String {
                 {host_grab_card}
             </div>"#
         )
-    } else {
-        format!(
-            r#"<div class="player-wait-note">
-                <span>O dono da sala (<strong>{}</strong>) está sorteando os números.</span>
-            </div>"#,
-            escape_html(&app.host_name)
-        )
-    };
-
-    let board_toggle_label = if app.show_caller_board {
-        "Ocultar Painel 1–75"
-    } else {
-        "Ver Painel 1–75"
-    };
-    let caller_board_html = if app.show_caller_board {
-        build_caller_board_html(&app.drawn_numbers)
     } else {
         String::new()
     };
@@ -519,43 +716,33 @@ fn build_playing_html(app: &App) -> String {
                 <span class="drawn-counter">{drawn_count} / 75</span>
             </div>
             <div class="ball-stage">
-                {current_ball_html}
+                <div class="{globe_ring_cls}">
+                    {hero_ball_html}
+                </div>
             </div>
             <div class="recent-strip">
                 <span class="recent-label">Últimos sorteados</span>
                 <div class="recent-balls">{recent_html}</div>
             </div>
             {host_draw_controls}
-            <div class="board-toggle-wrap">
-                <button id="btn-toggle-board" class="btn btn-ghost btn-sm btn-full">{board_toggle_label}</button>
-            </div>
-            {caller_board_html}
         </section>"#
     );
 
-    let card_panel = match app.my_card.as_ref() {
-        Some(card) => build_card_panel(
-            card,
-            &app.drawn_numbers,
-            app.mode,
-            GamePhase::Playing,
-            app.current_number,
-            app.invalid_cell_idx,
-        ),
-        None => r#"<section class="panel-card spectator-card">
-            <h3>Você está só sorteando</h3>
-            <p class="muted-text">Acompanhe o progresso dos jogadores ao lado ou clique em <strong>Pegar Cartela para Jogar</strong> para entrar na disputa!</p>
-        </section>"#
-            .to_string(),
-    };
-
-    let players_panel = build_players_panel(&app.players, &app.my_id, app.phase);
+    let board_panel = format!(
+        r#"<section class="panel-card">
+            <div class="card-panel-head">
+                <h3>Painel 1–75</h3>
+                <span class="count-pill">{drawn_count} saíram</span>
+            </div>
+            {board}
+        </section>"#,
+        board = build_caller_board_html(&app.drawn_numbers),
+    );
 
     format!(
-        r#"<div class="room-playing-layout">
-            <div class="col-caller">{caller_panel}</div>
-            <div class="col-card">{card_panel}</div>
-            <div class="col-players">{players_panel}</div>
+        r#"<div class="draw-tab-grid">
+            {caller_panel}
+            {board_panel}
         </div>"#
     )
 }
@@ -678,7 +865,7 @@ fn build_card_panel(
 
     let footer_html = match phase {
         GamePhase::Lobby => r#"<div class="card-footer-actions">
-            <span class="card-hint">Você pode trocar de cartela antes da partida começar.</span>
+            <span class="card-hint">Troque seus números antes da partida começar.</span>
             <button id="btn-regen-card" class="btn btn-soft btn-sm">Gerar Nova Cartela</button>
         </div>"#
             .to_string(),
@@ -742,7 +929,11 @@ fn build_card_panel(
     )
 }
 
-fn build_players_panel(players: &[crate::protocol::PlayerSummary], my_id: &str, phase: GamePhase) -> String {
+fn build_players_panel(
+    players: &[crate::protocol::PlayerSummary],
+    my_id: &str,
+    phase: GamePhase,
+) -> String {
     let mut rows = String::new();
     for p in players {
         let initial = p
@@ -828,6 +1019,18 @@ fn build_recent_balls_html(drawn: &[u8]) -> String {
     out
 }
 
+fn build_recent_mini_html(drawn: &[u8]) -> String {
+    let mut out = String::new();
+    for &num in drawn.iter().rev().skip(1).take(3) {
+        let letter = letter_for(num);
+        let cls = letter_color_class(letter);
+        out.push_str(&format!(
+            r#"<span class="recent-mini {cls}">{letter}{num:02}</span>"#
+        ));
+    }
+    out
+}
+
 fn build_caller_board_html(drawn: &[u8]) -> String {
     let ranges = [
         ('B', "ball-b", 1u8..=15u8),
@@ -854,6 +1057,13 @@ fn build_caller_board_html(drawn: &[u8]) -> String {
 }
 
 fn bind_home_events(doc: &Document) {
+    add_listener(doc, "btn-home-tab-join", "click", |_| {
+        with_app(|app| app.set_home_tab(HomeTab::Join));
+    });
+    add_listener(doc, "btn-home-tab-create", "click", |_| {
+        with_app(|app| app.set_home_tab(HomeTab::Create));
+    });
+
     add_listener(doc, "input-create-name", "input", |e| {
         if let Some(target) = e.target() {
             if let Ok(input) = target.dyn_into::<HtmlInputElement>() {
@@ -991,6 +1201,26 @@ fn bind_room_events(doc: &Document, phase: GamePhase, has_card: bool) {
         });
     });
 
+    add_listener(doc, "btn-tab-draw", "click", |_| {
+        with_app(|app| app.set_room_tab(RoomTab::Draw));
+    });
+
+    add_listener(doc, "btn-tab-card", "click", |_| {
+        with_app(|app| app.set_room_tab(RoomTab::Card));
+    });
+
+    add_listener(doc, "btn-tab-players", "click", |_| {
+        with_app(|app| app.set_room_tab(RoomTab::Players));
+    });
+
+    add_listener(doc, "btn-jump-card", "click", |_| {
+        with_app(|app| app.set_room_tab(RoomTab::Card));
+    });
+
+    add_listener(doc, "btn-go-start", "click", |_| {
+        with_app(|app| app.set_room_tab(RoomTab::Draw));
+    });
+
     add_listener(doc, "select-lobby-mode", "change", |e| {
         if let Some(target) = e.target() {
             if let Ok(sel) = target.dyn_into::<HtmlSelectElement>() {
@@ -1030,13 +1260,6 @@ fn bind_room_events(doc: &Document, phase: GamePhase, has_card: bool) {
         with_app(|app| app.set_auto_draw(8));
     });
 
-    add_listener(doc, "btn-toggle-board", "click", |_| {
-        with_app(|app| {
-            app.show_caller_board = !app.show_caller_board;
-        });
-        render_now();
-    });
-
     add_listener(doc, "btn-claim-bingo", "click", |_| {
         with_app(|app| app.claim_bingo());
     });
@@ -1045,7 +1268,6 @@ fn bind_room_events(doc: &Document, phase: GamePhase, has_card: bool) {
         with_app(|app| app.start_new_round());
     });
 
-    // Event delegation on #bingo-card-grid for clicking cells during Playing phase
     if phase == GamePhase::Playing && has_card {
         add_listener(doc, "bingo-card-grid", "click", |e| {
             let Some(target) = e.target() else {
