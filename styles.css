@@ -1536,52 +1536,115 @@ input,
 }
 
 /* ---------- Painel 1 a 75 ---------- */
-.caller-board-75 {
-  display: grid;
-  grid-template-columns: repeat(5, 1fr);
-  gap: 6px;
+/* Bandeja de madeira com filete de latão, parente da base do globo */
+.rack-panel {
+  container-type: inline-size;
+  padding: 12px 12px 14px;
+  border-radius: var(--radius);
+  color: var(--felt-ink);
+  background:
+    repeating-linear-gradient(91deg, rgba(0, 0, 0, 0.07) 0 2px, transparent 2px 9px, rgba(255, 220, 180, 0.035) 9px 11px, transparent 11px 23px),
+    linear-gradient(165deg, #8a5a45, #6b4133 45%, #54302a);
+  box-shadow:
+    inset 0 0 0 2px #c99a4b,
+    inset 0 0 0 3px rgba(50, 22, 10, 0.55),
+    inset 0 2px 5px 3px rgba(255, 225, 180, 0.14),
+    0 4px 0 #3c211b,
+    var(--shadow);
 }
 
-.cb-col,
-.cb-nums {
+.rack-panel h3 {
+  margin: 0 4px 8px;
+  font-size: 1.1rem;
+  text-shadow: 0 1px 0 rgba(40, 15, 8, 0.7);
+}
+
+.ball-rack {
+  --well: min((100cqw - 34px) / 8, 46px);
+  position: relative;
+  width: calc(var(--well) * 8 + 34px);
+  margin: 0 auto;
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 5px;
 }
 
-.cb-head {
-  text-align: center;
+/* rebaixo de cada letra */
+.rack-row {
+  display: grid;
+  grid-template-columns: 26px 1fr;
+  column-gap: 4px;
+  padding: 2px;
+  border-radius: 12px;
+  background: rgba(38, 16, 11, 0.5);
+  box-shadow: inset 0 2px 4px rgba(20, 6, 3, 0.6), 0 1px 0 rgba(255, 215, 170, 0.16);
+}
+
+.rack-letter {
+  grid-row: span 2;
+  display: grid;
+  place-items: center;
+  border-radius: 10px;
   font-family: var(--display);
   font-weight: 800;
-  font-size: 1.05rem;
-  line-height: 1.5;
-  color: var(--ball-dark);
+  font-size: 1.15rem;
+  color: #fff8e6;
+  background: linear-gradient(170deg, var(--ball), var(--ball-dark) 130%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.3);
 }
 
-.cb-num {
-  text-align: center;
-  font-size: 0.84rem;
-  font-weight: 700;
+.rack-line {
+  display: flex;
+}
+
+/* a segunda fileira encaixa nos vãos da primeira */
+.rack-line + .rack-line {
+  margin: calc(var(--well) * -0.1) 0 0 calc(var(--well) * 0.5);
+}
+
+.well {
+  width: var(--well);
+  height: var(--well);
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  background: radial-gradient(circle at 50% 50%, #3a1d16 0 30%, #2b130e 52%, #7d5443 59%, transparent 63%);
+  font-size: calc(var(--well) * 0.36);
   line-height: 1;
-  padding: 5px 0;
-  border-radius: 7px;
-  background: var(--paper-2);
-  color: #917f69;
+  color: #cfae94;
   font-variant-numeric: tabular-nums;
 }
 
-.cb-num.cb-hit {
-  background: var(--ball);
-  color: #fff;
+.well b {
+  font-weight: 700;
+}
+
+.well-latest {
+  box-shadow: 0 0 0 2.5px #ffd368, 0 0 12px 4px rgba(255, 205, 90, 0.6);
+}
+
+/* A bola 3D traz o próprio número; o do berço continua lá para leitores de tela. */
+.rack-3d .well-full b {
+  opacity: 0;
+}
+
+.rack-css .well-full b {
+  width: 90%;
+  height: 90%;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
   font-weight: 800;
+  color: #241c14;
+  background:
+    radial-gradient(ellipse 34% 20% at 36% 13%, rgba(255, 255, 255, 0.75), transparent 75%),
+    radial-gradient(circle at 50% 50%, #fffdf6 0 47%, rgba(0, 0, 0, 0.28) 49%, transparent 52%),
+    radial-gradient(circle at 36% 28%, var(--ball), var(--ball-dark) 105%);
+  box-shadow: 0 3px 4px rgba(0, 0, 0, 0.45);
 }
 
-.cb-num.cb-hit.ball-n {
-  color: #2e1c02;
-}
-
-.cb-num.cb-latest {
-  box-shadow: 0 0 0 2px var(--paper), 0 0 0 4px var(--ink);
+.ball-rack .marks-slot {
+  inset: -18px -10px -12px;
 }
 
 /* ---------- Preparação ---------- */
@@ -1959,16 +2022,8 @@ input,
     max-height: calc(100dvh - 300px);
   }
 
-  .board-panel {
-    padding: 12px 14px 14px;
-  }
-
-  .board-panel .card-panel-head {
-    margin-bottom: 4px;
-  }
-
-  .cb-num {
-    padding: 3.5px 0;
+  .ball-rack {
+    --well: min((100cqw - 34px) / 8, 46px, 4.7dvh);
   }
 
   .table-col .invite-panel {
@@ -2256,15 +2311,6 @@ input,
 
 /* Computador baixinho: painel mais junto para os jogadores aparecerem */
 @media (min-width: 1024px) and (max-height: 760px) {
-  .table-col .cb-nums {
-    gap: 2px;
-  }
-
-  .table-col .cb-num {
-    padding: 2px 0;
-    font-size: 0.78rem;
-  }
-
   .table-col .invite-qr {
     width: 96px;
     height: 96px;

@@ -26,19 +26,19 @@ const GROUND: usize = 5;
 const KIND_CHIP: f32 = 1.0;
 const KIND_COIN: f32 = 2.0;
 const KIND_BEAN: f32 = 3.0;
-const KIND_BALL: f32 = 4.0;
-const KIND_PAPER: f32 = 5.0;
+pub(super) const KIND_BALL: f32 = 4.0;
+pub(super) const KIND_PAPER: f32 = 5.0;
 
 /// Altura do olho, em casas.
 const EYE_H: f32 = 14.0;
 /// O olho fica do lado do jogador, não a pino: é o que revela a espessura das peças.
 const EYE_BACK: f32 = 5.0;
 /// Luz do alto, à esquerda: a sombra cai para baixo e para a direita.
-const LIGHT: V3 = v3(-0.36, 0.95, -0.3);
-const SOFTBOX: V3 = v3(-0.62, 0.62, -0.48);
+pub(super) const LIGHT: V3 = v3(-0.36, 0.95, -0.3);
+pub(super) const SOFTBOX: V3 = v3(-0.62, 0.62, -0.48);
 
 const FALL: f32 = 0.34;
-const SETTLED: f32 = 1.3;
+pub(super) const SETTLED: f32 = 1.3;
 const LEAVE: f32 = 0.18;
 const JUMP: f32 = 0.55;
 const STAMP: f32 = 0.62;
@@ -71,14 +71,14 @@ impl Piece {
 }
 
 /// Deslocamento em relação ao repouso.
-struct Pose {
-    offset: V3,
-    rot: Quat,
-    scale: f32,
+pub(super) struct Pose {
+    pub offset: V3,
+    pub rot: Quat,
+    pub scale: f32,
 }
 
 /// Arremessada do lado do jogador, quica duas vezes e assenta bambeando.
-fn drop_pose(marker: Marker, t: f32) -> Pose {
+pub(super) fn drop_pose(marker: Marker, t: f32) -> Pose {
     if t >= SETTLED {
         return Pose { offset: V3::ZERO, rot: Quat::IDENTITY, scale: 1.0 };
     }
@@ -112,7 +112,7 @@ fn drop_pose(marker: Marker, t: f32) -> Pose {
 }
 
 /// Projeção em que um ponto do papel (y = 0) cai sempre no mesmo pixel, esteja o olho onde estiver.
-fn paper_projection(eye: V3, half_w: f32, half_h: f32) -> Mat4 {
+pub(super) fn paper_projection(eye: V3, half_w: f32, half_h: f32) -> Mat4 {
     let (near, far) = (eye.y - 5.0, eye.y + 1.0);
     let a = (far + near) / (far - near);
     let b = -2.0 * far * near / (far - near);
@@ -477,7 +477,17 @@ pub fn available() -> bool {
     if !TRIED.replace(true) {
         let marks = Marks::new();
         if let Some(m) = &marks {
-            install_listeners(&m.canvas);
+            keep_alive(
+                &m.canvas,
+                |canvas| {
+                    let renderer = canvas.and_then(|c| Renderer::new(c, &build_meshes()).ok());
+                    with_marks(|m| m.renderer = renderer);
+                },
+                || {
+                    with_marks(|m| m.renderer.as_ref().map(|r| r.paint_atlas()));
+                },
+                request_frame,
+            );
         }
         MARKS.with(|cell| *cell.borrow_mut() = marks);
     }
@@ -537,10 +547,17 @@ fn request_frame() {
     });
 }
 
-fn install_listeners(canvas: &HtmlCanvasElement) {
-    let lost = Closure::wrap(Box::new(|e: web_sys::Event| {
+/// O que todo canvas avulso precisa: sobreviver à perda do contexto, acompanhar o tamanho da
+/// tela e repintar os números quando a fonte chega. `rebuild(None)` descarta o renderizador.
+pub(super) fn keep_alive(
+    canvas: &HtmlCanvasElement,
+    rebuild: fn(Option<&HtmlCanvasElement>),
+    repaint: fn(),
+    redraw: fn(),
+) {
+    let lost = Closure::wrap(Box::new(move |e: web_sys::Event| {
         e.prevent_default();
-        with_marks(|m| m.renderer = None);
+        rebuild(None);
         crate::app::render_now();
     }) as Box<dyn FnMut(web_sys::Event)>);
     let _ = canvas.add_event_listener_with_callback("webglcontextlost", lost.as_ref().unchecked_ref());
@@ -548,23 +565,22 @@ fn install_listeners(canvas: &HtmlCanvasElement) {
 
     let target = canvas.clone();
     let restored = Closure::wrap(Box::new(move || {
-        let renderer = Renderer::new(&target, &build_meshes()).ok();
-        with_marks(|m| m.renderer = renderer);
+        rebuild(Some(&target));
         crate::app::render_now();
     }) as Box<dyn FnMut()>);
     let _ = canvas
         .add_event_listener_with_callback("webglcontextrestored", restored.as_ref().unchecked_ref());
     restored.forget();
 
-    // A cartela acompanha a altura da tela (a barra do navegador aparece e some no celular).
+    // A altura da tela muda quando a barra do navegador aparece e some no celular.
     if let Some(w) = web_sys::window() {
-        let resized = Closure::wrap(Box::new(request_frame) as Box<dyn FnMut()>);
+        let resized = Closure::wrap(Box::new(redraw) as Box<dyn FnMut()>);
         let _ = w.add_event_listener_with_callback("resize", resized.as_ref().unchecked_ref());
         resized.forget();
     }
-    on_fonts_ready(|| {
-        with_marks(|m| m.renderer.as_ref().map(|r| r.paint_atlas()));
-        request_frame();
+    on_fonts_ready(move || {
+        repaint();
+        redraw();
     });
 }
 

@@ -7,6 +7,7 @@ pub mod marks;
 mod math;
 mod mesh;
 mod physics;
+pub mod rack;
 mod track;
 
 use std::cell::{Cell, RefCell};

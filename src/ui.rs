@@ -121,6 +121,7 @@ pub fn render() {
         render_toasts(app);
         attach_scene(app);
         attach_marks(app);
+        scene::rack::attach(&app.drawn_numbers);
     });
 }
 
@@ -1233,11 +1234,11 @@ fn build_waiting_panel(app: &App) -> String {
 
 fn build_board_panel(app: &App) -> String {
     format!(
-        r#"<section class="panel-card board-panel">
-            <div class="card-panel-head"><h3>Já saíram</h3></div>
+        r#"<section class="rack-panel">
+            <h3>Já saíram</h3>
             {}
         </section>"#,
-        build_caller_board_html(&app.drawn_numbers, app.current_number.filter(|_| !app.is_rolling)),
+        build_rack_html(&app.drawn_numbers, app.current_number.filter(|_| !app.is_rolling)),
     )
 }
 
@@ -1597,26 +1598,30 @@ fn build_players_panel(app: &App) -> String {
     )
 }
 
-fn build_caller_board_html(drawn: &[u8], latest: Option<u8>) -> String {
-    let mut cols = String::new();
+/// Bandeja com um berço por número: duas fileiras encaixadas (8 + 7) para cada letra.
+fn build_rack_html(drawn: &[u8], latest: Option<u8>) -> String {
+    let well = |n: u8| {
+        let state = match drawn.contains(&n) {
+            true if latest == Some(n) => "well-full well-latest",
+            true => "well-full",
+            false => "",
+        };
+        format!(r#"<span id="well-{n}" class="well {state}"><b>{n}</b></span>"#)
+    };
+    let mut rows = String::new();
     for (i, letter) in ['B', 'I', 'N', 'G', 'O'].into_iter().enumerate() {
-        let cls = letter_color_class(letter);
         let first = i as u8 * 15 + 1;
-        let nums: String = (first..first + 15)
-            .map(|n| {
-                let state = match drawn.contains(&n) {
-                    true if latest == Some(n) => format!("cb-hit cb-latest {cls}"),
-                    true => format!("cb-hit {cls}"),
-                    false => String::new(),
-                };
-                format!(r#"<span class="cb-num {state}">{n}</span>"#)
-            })
-            .collect();
-        cols.push_str(&format!(
-            r#"<div class="cb-col"><div class="cb-head {cls}">{letter}</div><div class="cb-nums">{nums}</div></div>"#
+        rows.push_str(&format!(
+            r#"<div class="rack-row {cls}"><span class="rack-letter">{letter}</span><div class="rack-line">{top}</div><div class="rack-line">{bottom}</div></div>"#,
+            cls = letter_color_class(letter),
+            top = (first..first + 8).map(well).collect::<String>(),
+            bottom = (first + 8..first + 15).map(well).collect::<String>(),
         ));
     }
-    format!(r#"<div class="caller-board-75">{cols}</div>"#)
+    format!(
+        r#"<div class="ball-rack {balls}">{rows}<div id="rack-slot" class="marks-slot" aria-hidden="true"></div></div>"#,
+        balls = if scene::rack::available() { "rack-3d" } else { "rack-css" },
+    )
 }
 
 fn bind_home_events(doc: &Document) {
