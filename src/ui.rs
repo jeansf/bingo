@@ -2,8 +2,7 @@ use std::cell::RefCell;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::{
-    Document, Element, Event, HtmlElement, HtmlInputElement, HtmlSelectElement, PointerEvent,
-    TouchEvent,
+    Document, Element, Event, HtmlElement, HtmlInputElement, PointerEvent, TouchEvent,
 };
 
 use crate::app::{
@@ -143,6 +142,106 @@ pub fn render_toasts(app: &App) {
     layer.set_inner_html(&html);
 }
 
+fn build_mode_picker_html(prefix: &str, selected: BingoMode) -> String {
+    let line_active = if selected == BingoMode::LineOrDiagonal {
+        "active"
+    } else {
+        ""
+    };
+    let full_active = if selected == BingoMode::FullCard {
+        "active"
+    } else {
+        ""
+    };
+    let line_checked = if selected == BingoMode::LineOrDiagonal {
+        "true"
+    } else {
+        "false"
+    };
+    let full_checked = if selected == BingoMode::FullCard {
+        "true"
+    } else {
+        "false"
+    };
+
+    // Mini 5x5 paper Bingo card SVG highlighting a winning row (row 2)
+    let svg_line = r##"<svg class="mode-card-svg" viewBox="0 0 64 64" aria-hidden="true">
+        <rect x="4" y="4" width="56" height="56" rx="7" fill="#fdf9ef" stroke="#403426" stroke-width="2.5"/>
+        <rect x="4" y="4" width="56" height="11" rx="5" fill="#1d8a62"/>
+        <line x1="4" y1="15" x2="60" y2="15" stroke="#403426" stroke-width="2"/>
+        <g stroke="#b9a78c" stroke-width="1">
+            <line x1="15.2" y1="15" x2="15.2" y2="60"/>
+            <line x1="26.4" y1="15" x2="26.4" y2="60"/>
+            <line x1="37.6" y1="15" x2="37.6" y2="60"/>
+            <line x1="48.8" y1="15" x2="48.8" y2="60"/>
+            <line x1="4" y1="24" x2="60" y2="24"/>
+            <line x1="4" y1="33" x2="60" y2="33"/>
+            <line x1="4" y1="42" x2="60" y2="42"/>
+            <line x1="4" y1="51" x2="60" y2="51"/>
+        </g>
+        <rect x="6" y="25" width="52" height="7" rx="3" fill="#e6532f" opacity="0.22"/>
+        <g fill="#e6532f">
+            <circle cx="9.6" cy="28.5" r="2.8"/>
+            <circle cx="20.8" cy="28.5" r="2.8"/>
+            <circle cx="32.0" cy="28.5" r="2.8"/>
+            <circle cx="43.2" cy="28.5" r="2.8"/>
+            <circle cx="54.4" cy="28.5" r="2.8"/>
+        </g>
+        <circle cx="32.0" cy="37.5" r="2.5" fill="#d49312"/>
+        <circle cx="20.8" cy="46.5" r="2.3" fill="#1d8a62" opacity="0.65"/>
+        <circle cx="43.2" cy="19.5" r="2.3" fill="#1d8a62" opacity="0.65"/>
+    </svg>"##;
+
+    // Mini 5x5 paper Bingo card SVG with all 25 cells stamped
+    let mut full_dots = String::new();
+    for r in 0..5 {
+        for c in 0..5 {
+            let cx = 9.6 + (c as f32) * 11.2;
+            let cy = 19.5 + (r as f32) * 9.0;
+            let color = if r == 2 && c == 2 { "#d49312" } else { "#1d8a62" };
+            full_dots.push_str(&format!(
+                r#"<circle cx="{:.1}" cy="{:.1}" r="2.6" fill="{}"/>"#,
+                cx, cy, color
+            ));
+        }
+    }
+    let svg_full = format!(
+        r##"<svg class="mode-card-svg" viewBox="0 0 64 64" aria-hidden="true">
+            <rect x="4" y="4" width="56" height="56" rx="7" fill="#fdf9ef" stroke="#403426" stroke-width="2.5"/>
+            <rect x="4" y="4" width="56" height="11" rx="5" fill="#e6532f"/>
+            <line x1="4" y1="15" x2="60" y2="15" stroke="#403426" stroke-width="2"/>
+            <g stroke="#b9a78c" stroke-width="1">
+                <line x1="15.2" y1="15" x2="15.2" y2="60"/>
+                <line x1="26.4" y1="15" x2="26.4" y2="60"/>
+                <line x1="37.6" y1="15" x2="37.6" y2="60"/>
+                <line x1="48.8" y1="15" x2="48.8" y2="60"/>
+                <line x1="4" y1="24" x2="60" y2="24"/>
+                <line x1="4" y1="33" x2="60" y2="33"/>
+                <line x1="4" y1="42" x2="60" y2="42"/>
+                <line x1="4" y1="51" x2="60" y2="51"/>
+            </g>
+            {full_dots}
+        </svg>"##
+    );
+
+    format!(
+        r#"<div class="mode-picker-grid" role="radiogroup" aria-label="Modo de jogo">
+            <button type="button" id="{prefix}-line" class="mode-option-card {line_active}" role="radio" aria-checked="{line_checked}">
+                <span class="mode-check-dot" aria-hidden="true"></span>
+                {svg_line}
+                <span class="mode-option-title">Quina</span>
+                <span class="mode-option-sub">Linha, coluna ou diagonal</span>
+            </button>
+            <button type="button" id="{prefix}-full" class="mode-option-card {full_active}" role="radio" aria-checked="{full_checked}">
+                <span class="mode-check-dot" aria-hidden="true"></span>
+                {svg_full}
+                <span class="mode-option-title">Cartela Cheia</span>
+                <span class="mode-option-sub">Todos os 25 números</span>
+            </button>
+        </div>"#
+    )
+}
+
 fn build_home_html(app: &App) -> String {
     let name_esc = escape_html(&app.my_name);
     let code_esc = escape_html(&app.join_code_input);
@@ -183,16 +282,7 @@ fn build_home_html(app: &App) -> String {
     } else {
         ""
     };
-    let sel_line = if app.create_mode == BingoMode::LineOrDiagonal {
-        "selected"
-    } else {
-        ""
-    };
-    let sel_full = if app.create_mode == BingoMode::FullCard {
-        "selected"
-    } else {
-        ""
-    };
+    let mode_picker = build_mode_picker_html("btn-create-mode", app.create_mode);
 
     let tab_join_active = if app.home_tab == HomeTab::Join { "active" } else { "" };
     let tab_create_active = if app.home_tab == HomeTab::Create { "active" } else { "" };
@@ -287,13 +377,10 @@ fn build_home_html(app: &App) -> String {
                             <input id="input-create-name" type="text" maxlength="24" placeholder="Ex: Ana Paula" value="{name_esc}" autocomplete="name" />
                         </label>
 
-                        <label class="field-group" for="select-create-mode">
-                            <span>Regra para bater Bingo</span>
-                            <select id="select-create-mode">
-                                <option value="line" {sel_line}>Linha, Coluna ou Diagonal</option>
-                                <option value="full" {sel_full}>Cartela Cheia</option>
-                            </select>
-                        </label>
+                        <div class="field-group">
+                            <span>Modo de jogo</span>
+                            {mode_picker}
+                        </div>
 
                         <label class="checkbox-row" for="chk-host-card">
                             <input id="chk-host-card" type="checkbox" {checked_attr} />
@@ -440,6 +527,21 @@ fn build_live_ball_rail(app: &App) -> String {
 
     let drawn_count = app.drawn_numbers.len();
     let recent_slots = build_rail_slots_html(&app.drawn_numbers);
+    let drum_cls = if app.is_rolling {
+        "rail-drum-mini active"
+    } else {
+        "rail-drum-mini"
+    };
+
+    let mini_drum = format!(
+        r#"<div class="{drum_cls}" aria-hidden="true">
+            <span class="mini-tumbler t-a ball-b"></span>
+            <span class="mini-tumbler t-b ball-i"></span>
+            <span class="mini-tumbler t-c ball-n"></span>
+            <span class="mini-tumbler t-d ball-g"></span>
+            <span class="mini-chute-neck"></span>
+        </div>"#
+    );
 
     if app.is_rolling {
         let preview = app.rolling_preview_num.unwrap_or(1);
@@ -447,18 +549,15 @@ fn build_live_ball_rail(app: &App) -> String {
         let ball_cls = letter_color_class(letter);
         return format!(
             r#"<div id="ball-rail" class="ball-rail ball-rail-rolling" aria-live="polite">
-                <div class="rail-drum-mini" aria-hidden="true">
-                    <span class="mini-tumbler t-a ball-b"></span>
-                    <span class="mini-tumbler t-b ball-i"></span>
-                    <span class="mini-tumbler t-c ball-n"></span>
-                    <span class="mini-tumbler t-d ball-g"></span>
-                </div>
-                <div id="banner-rolling-ball" class="rail-active-ball {ball_cls} is-rolling">
-                    <span class="ball-letter">{letter}</span>
-                    <span class="ball-num">{preview:02}</span>
-                </div>
-                <div class="rail-history-track">
-                    {recent_slots}
+                {mini_drum}
+                <div class="rail-track-surface">
+                    <div id="banner-rolling-ball" class="rail-active-ball {ball_cls} is-rolling">
+                        <span class="ball-letter">{letter}</span>
+                        <span class="ball-num">{preview:02}</span>
+                    </div>
+                    <div class="rail-history-track">
+                        {recent_slots}
+                    </div>
                 </div>
                 <span class="rail-count">{drawn_count}/75</span>
             </div>"#
@@ -486,12 +585,15 @@ fn build_live_ball_rail(app: &App) -> String {
 
             format!(
                 r#"<div id="ball-rail" class="ball-rail {hit_cls}" data-seq="{seq}" aria-live="polite">
-                    <div id="banner-rolling-ball" class="rail-active-ball {ball_cls} {hit_cls}">
-                        <span class="ball-letter">{letter}</span>
-                        <span class="ball-num">{num:02}</span>
-                    </div>
-                    <div class="rail-history-track">
-                        {recent_slots}
+                    {mini_drum}
+                    <div class="rail-track-surface">
+                        <div id="banner-rolling-ball" class="rail-active-ball {ball_cls} {hit_cls} ball-emerge-rail">
+                            <span class="ball-letter">{letter}</span>
+                            <span class="ball-num">{num:02}</span>
+                        </div>
+                        <div class="rail-history-track rail-track-shift">
+                            {recent_slots}
+                        </div>
                     </div>
                     <div class="rail-end-meta">
                         {jump_btn}
@@ -502,11 +604,14 @@ fn build_live_ball_rail(app: &App) -> String {
         }
         None => format!(
             r#"<div id="ball-rail" class="ball-rail ball-rail-empty" aria-live="polite">
-                <div id="banner-rolling-ball" class="rail-active-ball ball-empty-sm">
-                    <span class="ball-num">--</span>
-                </div>
-                <div class="rail-history-track">
-                    {recent_slots}
+                {mini_drum}
+                <div class="rail-track-surface">
+                    <div id="banner-rolling-ball" class="rail-active-ball ball-empty-sm">
+                        <span class="ball-num">--</span>
+                    </div>
+                    <div class="rail-history-track">
+                        {recent_slots}
+                    </div>
                 </div>
                 <span class="rail-count">0/75</span>
             </div>"#
@@ -657,8 +762,9 @@ fn build_card_tab_html(app: &App) -> String {
     )
 }
 
-fn build_globe_drum_html(rolling: bool, hero_ball_html: &str) -> String {
+fn build_globe_drum_html(rolling: bool, hero_ball_html: &str, drawn: &[u8]) -> String {
     let rolling_cls = if rolling { "rolling" } else { "" };
+    let track_tail = build_rail_slots_html(drawn);
     format!(
         r#"<div class="bingo-globe-drum {rolling_cls}">
             <div class="globe-glass-sphere">
@@ -671,8 +777,12 @@ fn build_globe_drum_html(rolling: bool, hero_ball_html: &str) -> String {
                 <span class="cage-ball cb-7 ball-g">58</span>
                 <div class="globe-highlight" aria-hidden="true"></div>
             </div>
-            <div class="globe-chute-pedestal">
-                {hero_ball_html}
+            <div class="globe-exit-chute">
+                <div class="chute-funnel" aria-hidden="true"></div>
+                <div class="globe-exit-track">
+                    {hero_ball_html}
+                    <div class="exit-track-tail">{track_tail}</div>
+                </div>
             </div>
         </div>"#
     )
@@ -681,16 +791,7 @@ fn build_globe_drum_html(rolling: bool, hero_ball_html: &str) -> String {
 fn build_draw_tab_html(app: &App) -> String {
     if app.phase == GamePhase::Lobby {
         if app.role == Role::Host {
-            let sel_line = if app.mode == BingoMode::LineOrDiagonal {
-                "selected"
-            } else {
-                ""
-            };
-            let sel_full = if app.mode == BingoMode::FullCard {
-                "selected"
-            } else {
-                ""
-            };
+            let mode_picker = build_mode_picker_html("btn-lobby-mode", app.mode);
             let toggle_card_label = if app.my_card.is_some() {
                 "Remover Minha Cartela"
             } else {
@@ -701,13 +802,10 @@ fn build_draw_tab_html(app: &App) -> String {
                     <section class="panel-card lobby-control-card">
                         <h2>Preparar Partida</h2>
                         <div class="lobby-actions-grid">
-                            <label class="field-group" for="select-lobby-mode">
-                                <span>Regra para vencer</span>
-                                <select id="select-lobby-mode">
-                                    <option value="line" {sel_line}>Linha, Coluna ou Diagonal</option>
-                                    <option value="full" {sel_full}>Cartela Cheia</option>
-                                </select>
-                            </label>
+                            <div class="field-group">
+                                <span>Modo de jogo</span>
+                                {mode_picker}
+                            </div>
 
                             <button id="btn-start-game" class="btn btn-primary btn-xl btn-full">Iniciar Partida</button>
                             <button id="btn-toggle-host-card" class="btn btn-soft btn-full">{toggle_card_label}</button>
@@ -766,7 +864,7 @@ fn build_draw_tab_html(app: &App) -> String {
         }
     };
 
-    let drum_html = build_globe_drum_html(app.is_rolling, &hero_ball_html);
+    let drum_html = build_globe_drum_html(app.is_rolling, &hero_ball_html, &app.drawn_numbers);
     let recent_html = build_recent_balls_html(&app.drawn_numbers);
     let drawn_count = app.drawn_numbers.len();
 
@@ -1186,17 +1284,12 @@ fn bind_home_events(doc: &Document) {
         }
     });
 
-    add_listener(doc, "select-create-mode", "change", |e| {
-        if let Some(target) = e.target() {
-            if let Ok(sel) = target.dyn_into::<HtmlSelectElement>() {
-                let mode = if sel.value() == "full" {
-                    BingoMode::FullCard
-                } else {
-                    BingoMode::LineOrDiagonal
-                };
-                with_app(|app| app.create_mode = mode);
-            }
-        }
+    add_listener(doc, "btn-create-mode-line", "click", |_| {
+        with_app(|app| app.set_create_mode(BingoMode::LineOrDiagonal));
+    });
+
+    add_listener(doc, "btn-create-mode-full", "click", |_| {
+        with_app(|app| app.set_create_mode(BingoMode::FullCard));
     });
 
     add_listener(doc, "chk-host-card", "change", |e| {
@@ -1549,17 +1642,12 @@ fn bind_room_events(doc: &Document, phase: GamePhase, has_card: bool) {
         with_app(|app| app.set_room_tab(RoomTab::Draw));
     });
 
-    add_listener(doc, "select-lobby-mode", "change", |e| {
-        if let Some(target) = e.target() {
-            if let Ok(sel) = target.dyn_into::<HtmlSelectElement>() {
-                let mode = if sel.value() == "full" {
-                    BingoMode::FullCard
-                } else {
-                    BingoMode::LineOrDiagonal
-                };
-                with_app(|app| app.set_host_mode(mode));
-            }
-        }
+    add_listener(doc, "btn-lobby-mode-line", "click", |_| {
+        with_app(|app| app.set_host_mode(BingoMode::LineOrDiagonal));
+    });
+
+    add_listener(doc, "btn-lobby-mode-full", "click", |_| {
+        with_app(|app| app.set_host_mode(BingoMode::FullCard));
     });
 
     add_listener(doc, "btn-start-game", "click", |_| {
