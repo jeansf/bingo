@@ -177,13 +177,13 @@ pub struct App {
     /// Instante (ms) em que o globo para de girar com o bico para baixo.
     pub globe_stops_at: f64,
     pub roll_gen: u64,
+    pub opening_gen: u64,
     pub unseen_card_hit: bool,
     pub marker: Marker,
     pub last_draw_alert: Option<DrawAlert>,
     pub invalid_cell_idx: Option<usize>,
     /// Casa recém-marcada, consumida pelo próximo render para soltar a ficha só uma vez.
     pub fresh_mark: std::cell::Cell<Option<usize>>,
-    pub notif_prompt_dismissed: bool,
     pub notif_request_in_flight: bool,
     pub toasts: Vec<ToastMessage>,
     pub next_toast_id: u64,
@@ -269,12 +269,12 @@ pub fn init_app() -> Rc<RefCell<App>> {
         rail_ball: None,
         globe_stops_at: 0.0,
         roll_gen: 0,
+        opening_gen: 0,
         unseen_card_hit: false,
         marker: Marker::load(),
         last_draw_alert: None,
         invalid_cell_idx: None,
         fresh_mark: std::cell::Cell::new(None),
-        notif_prompt_dismissed: false,
         notif_request_in_flight: false,
         toasts: Vec::new(),
         next_toast_id: 1,
@@ -543,17 +543,10 @@ impl App {
     pub fn prompt_notifications(&mut self) {
         match audio::notification_permission_state() {
             "granted" => {
-                self.notif_prompt_dismissed = true;
                 self.notif_request_in_flight = false;
-                self.push_toast(
-                    "success",
-                    "Notificações ativas!",
-                    "Você receberá alertas sempre que um número for sorteado.",
-                );
                 render_now();
             }
             "denied" => {
-                self.notif_prompt_dismissed = true;
                 self.push_toast(
                     "warning",
                     "Notificações bloqueadas",
@@ -561,7 +554,6 @@ impl App {
                 );
             }
             "unsupported" => {
-                self.notif_prompt_dismissed = true;
                 self.push_toast(
                     "info",
                     "Notificações indisponíveis",
@@ -574,23 +566,9 @@ impl App {
                     return;
                 }
                 self.notif_request_in_flight = true;
-                audio::request_notification_permission_with(|granted| {
+                audio::request_notification_permission_with(|_| {
                     with_app(|app| {
                         app.notif_request_in_flight = false;
-                        app.notif_prompt_dismissed = true;
-                        if granted {
-                            app.push_toast(
-                                "success",
-                                "Notificações ativadas!",
-                                "Você será avisado quando sair um número.",
-                            );
-                        } else {
-                            app.push_toast(
-                                "info",
-                                "Notificações não ativadas",
-                                "Você ainda pode acompanhar os números direto na tela.",
-                            );
-                        }
                     });
                     render_now();
                 });
@@ -598,25 +576,12 @@ impl App {
         }
     }
 
-    pub fn dismiss_notif_prompt(&mut self) {
-        self.notif_prompt_dismissed = true;
-        render_now();
-    }
-
     fn maybe_prompt_notifications_on_enter(&mut self) {
         if audio::notification_permission_state() == "default" && !self.notif_request_in_flight {
             self.notif_request_in_flight = true;
-            audio::request_notification_permission_with(|granted| {
+            audio::request_notification_permission_with(|_| {
                 with_app(|app| {
                     app.notif_request_in_flight = false;
-                    if granted {
-                        app.notif_prompt_dismissed = true;
-                        app.push_toast(
-                            "success",
-                            "Notificações ativadas!",
-                            "Você será avisado quando sair um número.",
-                        );
-                    }
                 });
                 render_now();
             });
@@ -941,7 +906,6 @@ impl App {
         if self.role != Role::Host {
             return;
         }
-        let creating = self.view == AppView::Home;
         self.link.opened(js_sys::Date::now());
         self.my_id = assigned_id;
         self.connecting = false;
@@ -949,23 +913,6 @@ impl App {
         self.sync_host_self_record();
         self.rebuild_public_players();
         self.persist_host_session(true);
-        if creating {
-            self.push_toast(
-                "success",
-                "Sala criada!",
-                format!("Compartilhe o link ou código {} com os jogadores.", self.room_code),
-            );
-        } else if self.announce_resume {
-            self.push_toast(
-                "success",
-                "Sala recuperada!",
-                format!(
-                    "Sala {} restaurada com {} bolas sorteadas.",
-                    self.room_code,
-                    self.drawn_numbers.len()
-                ),
-            );
-        }
         self.announce_resume = false;
     }
 
@@ -1195,13 +1142,6 @@ impl App {
         }
         self.link.dropped(js_sys::Date::now());
         self.stop_rolling();
-        if !self.replaced && !self.host_left {
-            self.push_toast(
-                "warning",
-                "Conexão perdida",
-                "Sua cartela continua salva. Reconectando automaticamente...",
-            );
-        }
         render_now();
     }
 
@@ -1227,15 +1167,17 @@ impl App {
                 .iter()
                 .filter(|&&n| self.my_card.as_ref().is_some_and(|c| c.contains_number(n)))
                 .count();
-            let body = match (missed.len(), on_card) {
-                (0, _) => "Sua cartela e os números foram sincronizados.".to_string(),
-                (n, 0) => format!("{n} bola(s) sincronizada(s); nenhuma na sua cartela."),
-                (n, c) => format!("{n} bola(s) sincronizada(s), {c} na sua cartela. Confira!"),
-            };
             if on_card > 0 && !self.card_visible() {
                 self.unseen_card_hit = true;
             }
-            self.push_toast("success", "Reconectado!", body);
+            // O banner some sozinho; só vale avisar se a pessoa tem números para conferir.
+            if on_card > 0 {
+                self.push_toast(
+                    "success",
+                    "Confira sua cartela",
+                    format!("Saíram {on_card} número(s) seus enquanto você estava fora."),
+                );
+            }
         }
         if std::mem::take(&mut self.pending_claim) {
             self.claim_bingo();
@@ -1353,7 +1295,21 @@ impl App {
             state: self.build_public_state(),
         });
         self.persist_host_session(true);
+        self.play_opening();
         render_now();
+    }
+
+    /// "Vamos começar!" na tela de todo mundo, por cima de tudo, por alguns segundos.
+    fn play_opening(&mut self) {
+        self.opening_gen += 1;
+        let gen = self.opening_gen;
+        crate::ui::show_opening(self);
+        audio::play_opening_sound(self.muted);
+        schedule_timeout(crate::ui::OPENING_MS, move || {
+            if with_app_ref(|app| app.opening_gen == gen).unwrap_or(false) {
+                crate::ui::hide_opening();
+            }
+        });
     }
 
     pub fn draw_number(&mut self) {
@@ -1428,11 +1384,6 @@ impl App {
             if !self.is_rolling {
                 schedule_auto_draw(secs, gen);
             }
-            self.push_toast(
-                "info",
-                "Sorteio automático ativo",
-                format!("Um novo número será sorteado a cada {}s.", secs),
-            );
         }
         render_now();
     }
@@ -1470,7 +1421,6 @@ impl App {
             state: self.build_public_state(),
         });
         self.persist_host_session(true);
-        self.push_toast("info", "Nova rodada", "Todo mundo recebeu uma cartela nova.");
         render_now();
     }
 
@@ -1479,13 +1429,6 @@ impl App {
             return;
         }
         if self.phase != GamePhase::Playing {
-            if self.phase == GamePhase::Lobby {
-                self.push_toast(
-                    "info",
-                    "Aguarde o início",
-                    "Enquanto isso, você pode trocar de cartela.",
-                );
-            }
             return;
         }
         let Some(card) = self.my_card.as_mut() else {
@@ -1818,7 +1761,7 @@ fn handle_host_incoming_message(peer_key: &str, raw: &str) {
                 remaining_to_win,
                 client_id,
             } => {
-                let was_here = app.host_players.remove(peer_key).is_some();
+                app.host_players.remove(peer_key);
                 let others: Vec<RosterEntry> = app
                     .host_players
                     .values()
@@ -1869,13 +1812,6 @@ fn handle_host_incoming_message(peer_key: &str, raw: &str) {
                     app.peer.send_to(peer_key, &json);
                 }
                 app.players_changed();
-                if resolved.replaces.is_none() && !was_here {
-                    app.push_toast(
-                        "info",
-                        "Novo jogador",
-                        format!("{} entrou na sala!", resolved.name),
-                    );
-                }
             }
             ClientToHost::Ping { t, rtt_ms } => {
                 if let Some(rec) = app.host_players.get_mut(peer_key) {
@@ -1892,9 +1828,7 @@ fn handle_host_incoming_message(peer_key: &str, raw: &str) {
             }
             ClientToHost::Leave => {
                 app.peer.remove_connection(peer_key);
-                if let Some(rec) = app.host_players.remove(peer_key) {
-                    app.push_toast("info", "Jogador saiu", format!("{} saiu da sala.", rec.name));
-                }
+                app.host_players.remove(peer_key);
                 app.players_changed();
             }
             ClientToHost::UpdateProgress {
@@ -1983,16 +1917,10 @@ fn handle_client_incoming_message(raw: &str) {
                 app.unseen_card_hit = false;
                 app.room_tab = RoomTab::Card;
                 app.persist_player_session(true);
-                app.push_toast(
-                    "success",
-                    "Começou!",
-                    match app.mode {
-                        BingoMode::LineOrDiagonal => "Feche uma linha, coluna ou diagonal.",
-                        BingoMode::FullCard => "Marque a cartela inteira.",
-                    },
-                );
+                app.play_opening();
             }
             HostToClient::DrawRolling { duration_ms, number } => {
+                crate::ui::hide_opening();
                 app.is_rolling = true;
                 app.rail_ball = None;
                 // Sem a bola no aviso (sala de versão antiga), o giro dura até o anúncio.
@@ -2032,11 +1960,6 @@ fn handle_client_incoming_message(raw: &str) {
                 app.my_card = Some(BingoCard::generate());
                 app.persist_player_session(true);
                 app.send_client_progress();
-                app.push_toast(
-                    "info",
-                    "Nova rodada!",
-                    "Você recebeu uma cartela nova.",
-                );
             }
             HostToClient::BingoApproved { state } => {
                 app.apply_public_state(state);

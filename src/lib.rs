@@ -21,4 +21,5 @@ pub fn start() {
     app::init_app();
     ui::render();
     ui::install_pull_guard();
+    ui::install_opening_skip();
 }

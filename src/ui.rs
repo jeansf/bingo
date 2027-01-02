@@ -747,29 +747,6 @@ fn build_room_html(app: &App, animate_ball: bool) -> String {
         String::new()
     };
 
-    // Só na espera: durante a partida a cartela precisa do espaço (o sino continua no topo).
-    let notif_prompt = if notif_state == "default"
-        && app.phase == GamePhase::Lobby
-        && !app.notif_prompt_dismissed
-        && !app.notif_request_in_flight
-    {
-        format!(
-            r#"<div id="notif-prompt-banner" class="notif-prompt-bar" role="region" aria-label="Permissão de notificações">
-                <div class="notif-prompt-text">
-                    {bell_ic}
-                    <span>Quer um aviso quando sair um número?</span>
-                </div>
-                <div class="notif-prompt-actions">
-                    <button id="btn-allow-notif" class="btn btn-primary btn-xs">Permitir</button>
-                    <button id="btn-dismiss-notif" class="micro-icon-btn" title="Agora não" aria-label="Dispensar">×</button>
-                </div>
-            </div>"#,
-            bell_ic = icon_bell()
-        )
-    } else {
-        String::new()
-    };
-
     let wide = platform::is_wide();
     let tab = app.current_tab();
     let (layout_cls, body) = if app.phase == GamePhase::Finished {
@@ -833,7 +810,6 @@ fn build_room_html(app: &App, animate_ball: bool) -> String {
             </header>
 
             {reconnect_banner}
-            {notif_prompt}
             {body}
         </div>"#,
         code = escape_html(&app.room_code),
@@ -1027,19 +1003,13 @@ fn build_card_tab_html(app: &App) -> String {
     let Some(card) = app.my_card.as_ref() else {
         return String::new();
     };
-    let lobby_bar = if app.phase != GamePhase::Lobby {
-        String::new()
-    } else if app.role == Role::Host {
+    let lobby_bar = if app.phase == GamePhase::Lobby && app.role == Role::Host {
         r#"<div class="lobby-mini-bar">
             <span>Tudo certo com a cartela?</span>
             <button id="btn-go-start" class="btn btn-primary btn-xs">Ir para a partida</button>
         </div>"#
-            .to_string()
     } else {
-        format!(
-            r#"<div class="lobby-mini-bar"><span class="wait-dots" aria-hidden="true"><i></i><i></i><i></i></span><span>Esperando <strong>{}</strong> começar</span></div>"#,
-            escape_html(&app.host_name),
-        )
+        ""
     };
     format!("{lobby_bar}{}", build_card_station(app, card))
 }
@@ -1057,6 +1027,7 @@ fn build_card_station(app: &App, card: &BingoCard) -> String {
         fresh: app.fresh_mark.get(),
         marker: app.marker,
     });
+    let wait = build_wait_box(app);
     let dock = if app.phase == GamePhase::Lobby {
         build_lobby_dock(app)
     } else {
@@ -1064,10 +1035,71 @@ fn build_card_station(app: &App, card: &BingoCard) -> String {
     };
     format!(
         r#"<div class="card-station">
-            <div class="card-fit">{paper}</div>
+            <div class="card-fit">{paper}{wait}</div>
             {dock}
         </div>"#
     )
+}
+
+const LETTER_BALLS: &str = r#"<div class="letter-balls" aria-hidden="true"><span class="pball ball-b">B</span><span class="pball ball-i">I</span><span class="pball ball-n">N</span><span class="pball ball-g">G</span><span class="pball ball-o">O</span></div>"#;
+
+/// Placa na frente da cartela de quem espera o dono da sala começar.
+fn build_wait_box(app: &App) -> String {
+    if app.phase != GamePhase::Lobby || app.role != Role::Player {
+        return String::new();
+    }
+    let crowd = match app.players.len() {
+        0 | 1 => String::new(),
+        n => format!(" Já são {n} na sala."),
+    };
+    format!(
+        r#"<div class="wait-veil"><div class="wait-box" role="status">
+            {LETTER_BALLS}
+            <strong>Aguardando o início do bingo</strong>
+            <span>{host} já vai começar.{crowd}</span>
+        </div></div>"#,
+        host = escape_html(&app.host_name),
+    )
+}
+
+/// Quanto dura a abertura da partida; o CSS reparte este tempo entre as três mensagens.
+pub const OPENING_MS: i32 = 3000;
+
+fn opening_layer() -> Option<Element> {
+    web_sys::window()?.document()?.get_element_by_id("opening-layer")
+}
+
+pub fn show_opening(app: &App) {
+    let Some(layer) = opening_layer() else { return };
+    let (first, last) = match (app.role, app.my_card.is_some()) {
+        (Role::Host, false) => ("Todo mundo pronto?", "Gire o globo!"),
+        _ => ("Cartela na mão?", "Boa sorte!"),
+    };
+    let goal = match app.mode {
+        BingoMode::LineOrDiagonal => "Vale linha, coluna ou diagonal",
+        BingoMode::FullCard => "Vale a cartela cheia",
+    };
+    layer.set_inner_html(&format!(
+        r#"<div class="opening">
+            {LETTER_BALLS}
+            <div class="opening-words"><b>{first}</b><b>Vamos começar!</b><b>{last}</b></div>
+            <span class="opening-goal">{goal}</span>
+        </div>"#
+    ));
+}
+
+pub fn hide_opening() {
+    if let Some(layer) = opening_layer() {
+        layer.set_inner_html("");
+    }
+}
+
+/// Um toque pula a abertura.
+pub fn install_opening_skip() {
+    let Some(layer) = opening_layer() else { return };
+    let skip = Closure::wrap(Box::new(|_: Event| hide_opening()) as Box<dyn FnMut(Event)>);
+    let _ = layer.add_event_listener_with_callback("click", skip.as_ref().unchecked_ref());
+    skip.forget();
 }
 
 fn marker_sample(marker: Marker) -> String {
@@ -1279,11 +1311,10 @@ fn build_waiting_panel(app: &App) -> String {
     };
     format!(
         r#"<section class="panel-card waiting-panel">
-            <h2>Esperando {host} começar</h2>
+            <h2>Como se ganha?</h2>
             <p>{goal}</p>
             <p>Saiu um número seu? Toque nele para marcar. Fechou? Aperte BINGO!</p>
         </section>"#,
-        host = escape_html(&app.host_name),
     )
 }
 
@@ -2028,14 +2059,6 @@ fn bind_room_events(doc: &Document, phase: GamePhase, has_card: bool) {
 
     add_listener(doc, "btn-enable-notif", "click", |_| {
         with_app(|app| app.prompt_notifications());
-    });
-
-    add_listener(doc, "btn-allow-notif", "click", |_| {
-        with_app(|app| app.prompt_notifications());
-    });
-
-    add_listener(doc, "btn-dismiss-notif", "click", |_| {
-        with_app(|app| app.dismiss_notif_prompt());
     });
 
     add_listener(doc, "btn-manual-reconnect", "click", |_| {

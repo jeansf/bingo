@@ -9,6 +9,7 @@ Jogo de Bingo multiplayer P2P em tempo real rodando diretamente no navegador com
 - **Notificações instantâneas**: ao sortear um número, todos os jogadores recebem banner animado, aviso sonoro sintetizado em Web Audio API (com destaque se o número está na cartela) e opção de notificação do navegador.
 - **Cena 3D em WebGL2, sem bibliotecas**: globo de sorteio com física das 75 bolas, bola 3D na aba Cartela, troféu na vitória e marcadores que caem na cartela. Arraste em volta do globo para girar a câmera.
 - **Sem recarregar por acidente**: dentro da sala, puxar a tela para baixo não atualiza a página.
+- **Espera e abertura**: quem entra vê a cartela atrás da placa "Aguardando o início do bingo", e a partida abre com "Vamos começar!" na tela de todos (um toque pula). Avisos no topo ficam só para o que pede atenção, como um BINGO recusado.
 - **Globo na mão**: o globo acompanha o dedo ou o mouse. Quem sorteia pode dar um impulso em vez de usar o botão; os outros giram só por diversão.
 - **Mesa completa no computador**: a partir de 1024 px, globo, cartela, painel e jogadores ficam lado a lado. No celular são abas ao alcance do polegar, e a cartela encolhe para o botão BINGO! nunca depender de rolagem.
 - **Trilho da bola sorteada**: o globo para com o bico para baixo, a portinha abre e a bola cai pelo aro do trilho, rola por uma espiral de latão com o número escondido e só o revela ao cair no copo, ao mesmo tempo em todos os aparelhos (`src/scene/track.rs`).

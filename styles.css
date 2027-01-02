@@ -611,7 +611,6 @@ input,
   30% { background: var(--gold); }
 }
 
-.notif-prompt-bar,
 .reconnect-bar,
 .lobby-mini-bar {
   display: flex;
@@ -625,13 +624,6 @@ input,
   background: var(--felt-well);
   font-size: 0.86rem;
   font-weight: 600;
-}
-
-.notif-prompt-text,
-.notif-prompt-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
 }
 
 .reconnect-bar {
@@ -653,25 +645,153 @@ input,
   justify-content: space-between;
 }
 
-.wait-dots {
-  display: inline-flex;
-  gap: 4px;
+/* ---------- Espera: placa na frente da cartela ---------- */
+.letter-balls {
+  display: flex;
+  justify-content: center;
+  gap: 6px;
 }
 
-.wait-dots i {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--gold);
-  animation: waitDot 1.2s ease-in-out infinite;
+.letter-balls .pball {
+  animation: ballHop 1.6s ease-in-out infinite;
 }
 
-.wait-dots i:nth-child(2) { animation-delay: 0.16s; }
-.wait-dots i:nth-child(3) { animation-delay: 0.32s; }
+.letter-balls .pball:nth-child(2) { animation-delay: 0.12s; }
+.letter-balls .pball:nth-child(3) { animation-delay: 0.24s; }
+.letter-balls .pball:nth-child(4) { animation-delay: 0.36s; }
+.letter-balls .pball:nth-child(5) { animation-delay: 0.48s; }
 
-@keyframes waitDot {
-  0%, 60%, 100% { transform: none; opacity: 0.45; }
-  30% { transform: translateY(-4px); opacity: 1; }
+@keyframes ballHop {
+  0%, 45%, 100% { transform: none; }
+  18% { transform: translateY(-9px); }
+}
+
+.wait-veil {
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  display: grid;
+  place-items: center;
+  /* um pouco acima do meio: sobra cartela à vista embaixo */
+  padding-bottom: 16%;
+  pointer-events: none;
+}
+
+.wait-box {
+  width: min(86%, 340px);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 20px 18px 18px;
+  border-radius: var(--radius);
+  text-align: center;
+  color: var(--felt-ink);
+  background: radial-gradient(ellipse 90% 80% at 50% 20%, #14694d, #0a3f2f);
+  box-shadow:
+    inset 0 0 0 2px #d9a94f,
+    inset 0 0 0 5px rgba(3, 26, 19, 0.35),
+    0 16px 34px rgba(2, 20, 14, 0.55);
+}
+
+.wait-box strong {
+  margin-top: 4px;
+  font-family: var(--display);
+  font-size: 1.5rem;
+  line-height: 1.1;
+  text-wrap: balance;
+}
+
+.wait-box > span {
+  font-size: 0.88rem;
+  color: var(--felt-soft);
+  overflow-wrap: anywhere;
+}
+
+/* ---------- Abertura da partida ---------- */
+.opening {
+  position: fixed;
+  inset: 0;
+  z-index: 95;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 22px;
+  padding: 20px;
+  text-align: center;
+  color: var(--felt-ink);
+  background: radial-gradient(ellipse 80% 60% at 50% 45%, rgba(20, 105, 77, 0.94), rgba(3, 30, 22, 0.95));
+  animation: openingFade 3s ease both;
+}
+
+.opening .letter-balls {
+  gap: clamp(6px, 2vw, 14px);
+}
+
+.opening .pball {
+  --size: clamp(46px, 13vw, 78px);
+  animation: ballDrop 0.7s cubic-bezier(0.3, 1.5, 0.5, 1) both;
+}
+
+.opening-words {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  min-height: 2.2em;
+  font-family: var(--display);
+  font-size: clamp(2.4rem, 11vw, 5rem);
+  line-height: 1.05;
+}
+
+.opening-words b {
+  grid-area: 1 / 1;
+  font-weight: 800;
+  text-wrap: balance;
+  text-shadow: 0 4px 0 rgba(2, 20, 14, 0.45);
+  animation: openingWord 1s ease both;
+}
+
+.opening-words b:nth-child(2) {
+  color: var(--gold);
+  animation-delay: 0.92s;
+}
+
+.opening-words b:nth-child(3) { animation-delay: 1.9s; }
+
+.opening-goal {
+  padding: 7px 16px;
+  border-radius: 999px;
+  background: rgba(3, 26, 19, 0.5);
+  font-weight: 700;
+}
+
+@keyframes openingFade {
+  0%, 100% { opacity: 0; }
+  7%, 92% { opacity: 1; }
+}
+
+@keyframes openingWord {
+  0% { opacity: 0; transform: scale(0.5); }
+  20% { opacity: 1; transform: scale(1.08); }
+  30%, 82% { opacity: 1; transform: none; }
+  100% { opacity: 0; transform: scale(1.18); }
+}
+
+@keyframes ballDrop {
+  from { opacity: 0; transform: translateY(-45vh) rotate(-160deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .letter-balls .pball,
+  .opening,
+  .opening-words b {
+    animation: none;
+  }
+
+  .opening-words b:not(:nth-child(2)) {
+    display: none;
+  }
 }
 
 /* ---------- Cena 3D (canvas WebGL único, movido entre telas) ---------- */
@@ -949,6 +1069,7 @@ input,
 }
 
 .card-fit {
+  position: relative;
   container-type: size;
   flex: 0 1 560px;
   min-height: 0;
@@ -2458,7 +2579,6 @@ body {
   .conn-signal.sig-off i,
   .btn-bingo-ready,
   .cell-called,
-  .wait-dots i,
   .tab-dot-alert,
   .slide-from-right,
   .slide-from-left,

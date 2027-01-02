@@ -98,6 +98,18 @@ pub fn play_mark_sound(muted: bool, marked: bool) {
     }
 }
 
+/// Três chamadas subindo, uma para cada mensagem da abertura.
+pub fn play_opening_sound(muted: bool) {
+    if muted {
+        return;
+    }
+    for (freq, at) in [(392.0, 0.05), (523.25, 0.95), (659.25, 1.95)] {
+        play_tone(freq, at, 0.22, 0.13, OscillatorType::Triangle);
+        play_tone(freq * 1.5, at + 0.07, 0.26, 0.09, OscillatorType::Sine);
+    }
+    play_tone(1046.5, 2.1, 0.4, 0.1, OscillatorType::Triangle);
+}
+
 pub fn play_invalid_sound(muted: bool) {
     if muted {
         return;
