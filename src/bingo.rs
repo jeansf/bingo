@@ -135,18 +135,14 @@ impl BingoCard {
         Self { numbers, marked }
     }
 
-    /// Cartela em branco com números vindos de outro aparelho, ou `None` se não forem válidos.
-    pub fn from_numbers(numbers: [u8; 25]) -> Option<Self> {
-        let valid = numbers.iter().enumerate().all(|(i, &n)| {
-            if i == 12 {
-                return n == 0;
+    /// Cartela nova, diferente de todas as que já estão em uso.
+    pub fn generate_unlike(taken: &[[u8; 25]]) -> Self {
+        loop {
+            let card = Self::generate();
+            if !taken.iter().any(|t| same_numbers(t, &card.numbers)) {
+                return card;
             }
-            let start = (i % 5) as u8 * 15;
-            n > start && n <= start + 15 && numbers.iter().filter(|&&m| m == n).count() == 1
-        });
-        let mut marked = [false; 25];
-        marked[12] = true;
-        valid.then_some(Self { numbers, marked })
+        }
     }
 
     pub fn marked_count(&self) -> u8 {
@@ -313,6 +309,11 @@ impl BingoCard {
     }
 }
 
+/// Os mesmos 24 números, mesmo que em outra ordem, contam como cartela repetida.
+pub fn same_numbers(a: &[u8; 25], b: &[u8; 25]) -> bool {
+    a.iter().all(|n| b.contains(n))
+}
+
 pub fn draw_next_number(drawn_numbers: &[u8]) -> Option<u8> {
     let mut remaining: Vec<u8> = (1u8..=75)
         .filter(|n| !drawn_numbers.contains(n))
@@ -327,6 +328,26 @@ pub fn draw_next_number(drawn_numbers: &[u8]) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_numbers_in_another_order_are_a_repeated_card() {
+        let a = BingoCard::generate().numbers;
+        let mut b = a;
+        b.swap(0, 5);
+        assert!(same_numbers(&a, &b));
+        b[0] = (1..=15).find(|n| !a.contains(n)).unwrap();
+        assert!(!same_numbers(&a, &b));
+    }
+
+    #[test]
+    fn a_full_room_never_repeats_a_card() {
+        let mut taken: Vec<[u8; 25]> = Vec::new();
+        for _ in 0..500 {
+            let card = BingoCard::generate_unlike(&taken).numbers;
+            assert!(!taken.iter().any(|t| same_numbers(t, &card)));
+            taken.push(card);
+        }
+    }
 
     #[test]
     fn generated_card_has_valid_ranges_and_free_center() {

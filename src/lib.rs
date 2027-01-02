@@ -1,7 +1,6 @@
 mod app;
 mod audio;
 mod bingo;
-mod deal;
 mod link;
 mod marker;
 mod peer;

@@ -7,9 +7,8 @@ use wasm_bindgen::JsCast;
 
 use crate::audio;
 use crate::bingo::{
-    draw_next_number, generate_room_code, letter_for, shuffle, BingoCard, BingoMode, GamePhase,
+    draw_next_number, generate_room_code, letter_for, same_numbers, BingoCard, BingoMode, GamePhase,
 };
-use crate::deal::{deal_card, same_card};
 use crate::marker::Marker;
 use crate::link::{Link, LinkAction, FREEZE_GAP_MS};
 use crate::peer::{connection_peer_id, room_code_to_peer_id, PeerBridge};
@@ -71,7 +70,7 @@ pub struct HostPlayerRecord {
     pub has_card: bool,
     pub marked_count: u8,
     pub remaining_to_win: usize,
-    /// Números da cartela, para as próximas não empatarem com ela. `None` em abas antigas.
+    /// Números da cartela; `None` em abas antigas, que não os informam.
     pub numbers: Option<[u8; 25]>,
     pub connected: bool,
     pub client_id: String,
@@ -151,10 +150,6 @@ pub struct App {
 
     // Local player's card (also used by Host when host has a card)
     pub my_card: Option<BingoCard>,
-    /// A cartela na mão é provisória: a de verdade está vindo do dono.
-    pub awaiting_card: bool,
-    /// Versão do protocolo do dono; 0 até a primeira resposta.
-    pub host_protocol: u8,
 
     // Resilience & reconnect state
     pub resumable_host: Option<SavedHostSession>,
@@ -265,8 +260,6 @@ pub fn init_app() -> Rc<RefCell<App>> {
         announce_resume: false,
         sync_queued: false,
         pending_claim: false,
-        awaiting_card: false,
-        host_protocol: 0,
         replaced: false,
         host_left: false,
         connecting: false,
@@ -999,16 +992,9 @@ impl App {
         let preserved_card = load_player_session()
             .filter(|p| p.room_code == clean_code)
             .and_then(|p| p.my_card);
-        self.take_saved_card(preserved_card);
+        self.my_card = preserved_card.or_else(|| Some(BingoCard::generate()));
         render_now();
         self.start_networking(false);
-    }
-
-    /// Quem já tem cartela nesta sala fica com ela; quem chega agora recebe uma do dono.
-    fn take_saved_card(&mut self, saved: Option<BingoCard>) {
-        self.host_protocol = 0;
-        self.awaiting_card = saved.is_none();
-        self.my_card = saved.or_else(|| Some(BingoCard::generate()));
     }
 
     fn resume_player_session(&mut self, ps: SavedPlayerSession) {
@@ -1018,7 +1004,7 @@ impl App {
         self.room_tab = RoomTab::Card;
         self.room_code = ps.room_code;
         self.my_name = ps.player_name;
-        self.take_saved_card(ps.my_card);
+        self.my_card = ps.my_card.or_else(|| Some(BingoCard::generate()));
         self.drawn_numbers.clear();
         self.current_number = None;
         self.winner = None;
@@ -1155,8 +1141,7 @@ impl App {
                 .map(|c| c.remaining_to_win(&self.drawn_numbers, self.mode))
                 .unwrap_or(25),
             client_id: self.client_id.clone(),
-            numbers: self.settled_numbers(),
-            wants_card: self.awaiting_card,
+            numbers: self.my_card.as_ref().map(|c| c.numbers),
         });
         self.announce_resume = returning;
     }
@@ -1264,7 +1249,7 @@ impl App {
         if self.role != Role::Host || self.phase != GamePhase::Lobby || wants == self.my_card.is_some() {
             return;
         }
-        self.my_card = wants.then(|| self.deal_for(&self.my_id));
+        self.my_card = wants.then(|| self.new_host_card());
         self.sync_host_self_record();
         self.rebuild_public_players();
         self.broadcast_state_sync();
@@ -1279,23 +1264,17 @@ impl App {
         if self.my_card.is_none() {
             return;
         }
+        self.my_card = Some(match self.role {
+            Role::Host => self.new_host_card(),
+            _ => BingoCard::generate(),
+        });
         audio::play_mark_sound(self.muted, true);
-        if self.role == Role::Player && self.host_protocol >= 3 && self.is_connected() {
-            self.awaiting_card = true;
-            if self.send_to_host(&ClientToHost::RequestCard) {
-                render_now();
-                return;
-            }
-            self.awaiting_card = false;
-        }
         if self.role == Role::Host {
-            self.my_card = Some(self.deal_for(&self.my_id));
             self.sync_host_self_record();
             self.rebuild_public_players();
             self.broadcast_state_sync();
             self.persist_host_session(true);
         } else {
-            self.my_card = Some(BingoCard::generate());
             self.persist_player_session(true);
             self.send_client_progress();
         }
@@ -1441,7 +1420,12 @@ impl App {
         self.current_number = None;
         self.winner = None;
         self.last_draw_alert = None;
+        if self.my_card.is_some() {
+            self.my_card = Some(BingoCard::generate());
+        }
         for rec in self.host_players.values_mut() {
+            // Cada um pega outra cartela ao receber a rodada nova e informa os números.
+            rec.numbers = None;
             if rec.has_card {
                 rec.marked_count = 1;
                 rec.remaining_to_win = match self.mode {
@@ -1456,7 +1440,6 @@ impl App {
         self.broadcast(&HostToClient::RoundReset {
             state: self.build_public_state(),
         });
-        self.deal_new_round();
         self.persist_host_session(true);
         render_now();
     }
@@ -1468,8 +1451,6 @@ impl App {
         if self.phase != GamePhase::Playing {
             return;
         }
-        // Marcou: a cartela na mão passa a ser a definitiva.
-        self.awaiting_card = false;
         let Some(card) = self.my_card.as_mut() else {
             return;
         };
@@ -1616,65 +1597,36 @@ impl App {
                 player_id: self.my_id.clone(),
                 marked_count: card.marked_count(),
                 remaining_to_win: card.remaining_to_win(&self.drawn_numbers, self.mode),
-                numbers: self.settled_numbers(),
+                numbers: Some(card.numbers),
             });
         }
     }
 
-    fn settled_numbers(&self) -> Option<[u8; 25]> {
-        self.my_card.as_ref().filter(|_| !self.awaiting_card).map(|c| c.numbers)
-    }
-
-    /// Cartela que menos empata com as que estão na sala, fora a de quem vai recebê-la.
-    fn deal_for(&self, player_key: &str) -> BingoCard {
-        let in_play: Vec<[u8; 25]> = self
+    /// Cartela nova do dono, diferente das que estão com os jogadores.
+    fn new_host_card(&self) -> BingoCard {
+        let taken: Vec<[u8; 25]> = self
             .host_players
             .values()
-            .filter(|r| r.id != player_key)
+            .filter(|r| !r.is_host)
             .filter_map(|r| r.numbers)
             .collect();
-        deal_card(&in_play)
+        BingoCard::generate_unlike(&taken)
     }
 
-    /// Alguém chegou com uma cartela guardada igual à de outra pessoa. Só na sala de espera:
-    /// depois de começar, ninguém perde o que já marcou.
-    fn has_repeated_card(&self, player_key: &str) -> bool {
-        let Some(mine) = self.host_players.get(player_key).and_then(|r| r.numbers) else {
-            return false;
+    /// Pede outra cartela a quem chegou com uma igual à de alguém. Quem já marcou números
+    /// não perde a sua.
+    fn refuse_repeated_card(&self, player_key: &str) {
+        let Some(rec) = self.host_players.get(player_key).filter(|r| r.marked_count <= 1) else {
+            return;
         };
-        self.phase == GamePhase::Lobby
-            && self
-                .host_players
-                .values()
-                .any(|r| r.id != player_key && r.numbers.is_some_and(|n| same_card(&n, &mine)))
-    }
-
-    fn send_card_to(&mut self, player_key: &str) {
-        let numbers = self.deal_for(player_key).numbers;
-        if let Some(rec) = self.host_players.get_mut(player_key) {
-            rec.numbers = Some(numbers);
-        }
-        if let Ok(json) = serde_json::to_string(&HostToClient::DealCard { numbers }) {
-            self.peer.send_to(player_key, &json);
-        }
-    }
-
-    /// Rodada nova: todo mundo recebe outra cartela, numa ordem sorteada, porque em sala
-    /// pequena quem recebe por último fica com os números mais repetidos.
-    fn deal_new_round(&mut self) {
-        let mut keys: Vec<String> = Vec::new();
-        for rec in self.host_players.values_mut() {
-            if rec.numbers.take().is_some() && (rec.is_host || rec.connected) {
-                keys.push(rec.id.clone());
-            }
-        }
-        shuffle(&mut keys);
-        for key in keys {
-            if key == self.my_id {
-                self.my_card = Some(self.deal_for(&key));
-                self.sync_host_self_record();
-            } else {
-                self.send_card_to(&key);
+        let Some(mine) = rec.numbers else { return };
+        let repeated = self
+            .host_players
+            .values()
+            .any(|r| r.id != rec.id && r.numbers.is_some_and(|n| same_numbers(&n, &mine)));
+        if repeated {
+            if let Ok(json) = serde_json::to_string(&HostToClient::CardTaken) {
+                self.peer.send_to(player_key, &json);
             }
         }
     }
@@ -1810,10 +1762,6 @@ impl App {
         self.host_name = state.host_name;
         self.phase = state.phase;
         self.mode = state.mode;
-        self.host_protocol = state.protocol;
-        if state.protocol < 3 {
-            self.awaiting_card = false;
-        }
         self.drawn_numbers = state.drawn_numbers;
         self.current_number = state.current_number;
         self.players = state.players;
@@ -1854,7 +1802,6 @@ fn handle_host_incoming_message(peer_key: &str, raw: &str) {
                 remaining_to_win,
                 client_id,
                 numbers,
-                wants_card,
             } => {
                 app.host_players.remove(peer_key);
                 let others: Vec<RosterEntry> = app
@@ -1891,7 +1838,7 @@ fn handle_host_incoming_message(peer_key: &str, raw: &str) {
                         has_card,
                         marked_count,
                         remaining_to_win,
-                        numbers: numbers.filter(|n| BingoCard::from_numbers(*n).is_some()),
+                        numbers,
                         connected: true,
                         client_id,
                         ping_ms: None,
@@ -1907,16 +1854,8 @@ fn handle_host_incoming_message(peer_key: &str, raw: &str) {
                 if let Ok(json) = serde_json::to_string(&welcome) {
                     app.peer.send_to(peer_key, &json);
                 }
-                if wants_card || app.has_repeated_card(peer_key) {
-                    app.send_card_to(peer_key);
-                }
+                app.refuse_repeated_card(peer_key);
                 app.players_changed();
-            }
-            ClientToHost::RequestCard => {
-                let known = app.host_players.contains_key(peer_key);
-                if known && app.phase == GamePhase::Lobby {
-                    app.send_card_to(peer_key);
-                }
             }
             ClientToHost::Ping { t, rtt_ms } => {
                 if let Some(rec) = app.host_players.get_mut(peer_key) {
@@ -1943,15 +1882,11 @@ fn handle_host_incoming_message(peer_key: &str, raw: &str) {
                 numbers,
             } => {
                 if let Some(rec) = app.host_players.get_mut(peer_key) {
-                    if let Some(card) = numbers.and_then(BingoCard::from_numbers) {
-                        rec.numbers = Some(card.numbers);
-                    }
                     rec.marked_count = marked_count;
                     rec.remaining_to_win = remaining_to_win;
+                    rec.numbers = numbers;
                 }
-                if app.has_repeated_card(peer_key) {
-                    app.send_card_to(peer_key);
-                }
+                app.refuse_repeated_card(peer_key);
                 app.players_changed();
             }
             ClientToHost::ClaimBingo {
@@ -2035,8 +1970,6 @@ fn handle_client_incoming_message(raw: &str) {
                 app.roll_gen += 1;
                 app.unseen_card_hit = false;
                 app.room_tab = RoomTab::Card;
-                // Começou antes de a troca chegar ao dono: vale a cartela que está na mão.
-                app.awaiting_card = false;
                 app.persist_player_session(true);
                 app.play_opening();
             }
@@ -2079,19 +2012,15 @@ fn handle_client_incoming_message(raw: &str) {
                 app.is_rolling = false;
                 app.unseen_card_hit = false;
                 app.my_card = Some(BingoCard::generate());
-                app.awaiting_card = app.host_protocol >= 3;
                 app.persist_player_session(true);
                 app.send_client_progress();
             }
-            HostToClient::DealCard { numbers } => {
-                if app.awaiting_card || app.phase == GamePhase::Lobby {
-                    if let Some(card) = BingoCard::from_numbers(numbers) {
-                        app.my_card = Some(card);
-                    }
+            HostToClient::CardTaken => {
+                if app.my_card.as_ref().is_some_and(|c| c.marked_count() <= 1) {
+                    app.my_card = Some(BingoCard::generate());
+                    app.persist_player_session(true);
+                    app.send_client_progress();
                 }
-                app.awaiting_card = false;
-                app.persist_player_session(true);
-                app.send_client_progress();
             }
             HostToClient::BingoApproved { state } => {
                 app.apply_public_state(state);
