@@ -5,7 +5,7 @@ Jogo de Bingo multiplayer P2P em tempo real rodando diretamente no navegador com
 ## Funcionalidades
 
 - **Salas em tempo real via PeerJS**: crie uma sala com código curto ou link direto (`?sala=CODIGO`) sem precisar de servidor próprio.
-- **Dono da Sala (Apresentador) + Jogador**: o dono da sala sorteia os números (manual ou automático a cada 5s / 8s) e também pode pegar uma cartela para jogar junto.
+- **Dono da Sala (Apresentador) + Jogador**: o dono da sala sorteia os números (manual ou automático a cada 5s / 8s) e, antes de começar, escolhe se só apresenta (padrão) ou se pega uma cartela para jogar junto.
 - **Notificações instantâneas**: ao sortear um número, todos os jogadores recebem banner animado, aviso sonoro sintetizado em Web Audio API (com destaque se o número está na cartela) e opção de notificação do navegador.
 - **Cena 3D em WebGL2, sem bibliotecas**: globo de sorteio com física das 75 bolas, bola 3D na aba Cartela, troféu na vitória e marcadores que caem na cartela. Arraste em volta do globo para girar a câmera.
 - **Sem recarregar por acidente**: dentro da sala, puxar a tela para baixo não atualiza a página.

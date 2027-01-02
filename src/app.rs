@@ -133,7 +133,6 @@ pub struct App {
     pub my_name: String,
     pub join_code_input: String,
     pub create_mode: BingoMode,
-    pub host_wants_card_on_create: bool,
 
     pub room_code: String,
     pub host_name: String,
@@ -239,7 +238,6 @@ pub fn init_app() -> Rc<RefCell<App>> {
         my_name: saved_name,
         join_code_input: url_room,
         create_mode: BingoMode::LineOrDiagonal,
-        host_wants_card_on_create: true,
         room_code: String::new(),
         host_name: String::new(),
         phase: GamePhase::Lobby,
@@ -477,6 +475,8 @@ impl App {
     /// Abas na ordem em que aparecem. Antes da partida o jogador não tem bolas para ver.
     pub fn room_tabs(&self) -> &'static [RoomTab] {
         match (self.role, self.phase) {
+            // Sem cartela não há o que mostrar nessa aba.
+            (Role::Host, _) if self.my_card.is_none() => &[RoomTab::Draw, RoomTab::Players],
             (Role::Host, _) => &[RoomTab::Draw, RoomTab::Card, RoomTab::Players],
             (_, GamePhase::Lobby) => &[RoomTab::Card, RoomTab::Players],
             _ => &[RoomTab::Card, RoomTab::Draw, RoomTab::Players],
@@ -653,11 +653,8 @@ impl App {
         self.unseen_card_hit = false;
         self.host_players.clear();
 
-        if self.host_wants_card_on_create {
-            self.my_card = Some(BingoCard::generate());
-        } else {
-            self.my_card = None;
-        }
+        // O padrão é só apresentar; a cartela se pega na sala de espera.
+        self.my_card = None;
 
         render_now();
         self.start_networking(false);
@@ -1290,28 +1287,12 @@ impl App {
         render_now();
     }
 
-    pub fn toggle_host_card(&mut self) {
-        if self.role != Role::Host {
+    /// O dono decide na sala de espera se joga também ou só apresenta.
+    pub fn set_host_card(&mut self, wants: bool) {
+        if self.role != Role::Host || self.phase != GamePhase::Lobby || wants == self.my_card.is_some() {
             return;
         }
-        if self.my_card.is_some() {
-            if self.phase == GamePhase::Lobby {
-                self.my_card = None;
-                if self.room_tab == RoomTab::Card {
-                    self.room_tab = RoomTab::Draw;
-                }
-                self.push_toast("info", "Cartela removida", "Você está apenas apresentando o sorteio.");
-            } else {
-                self.push_toast("warning", "Partida em andamento", "Você já está jogando nesta rodada.");
-            }
-        } else {
-            self.my_card = Some(BingoCard::generate());
-            self.push_toast(
-                "success",
-                "Cartela garantida!",
-                "Agora é só marcar os números sorteados.",
-            );
-        }
+        self.my_card = wants.then(BingoCard::generate);
         self.sync_host_self_record();
         self.rebuild_public_players();
         self.broadcast_state_sync();

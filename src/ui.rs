@@ -27,6 +27,7 @@ fn consume_slide_class(app: &App) -> &'static str {
 
 thread_local! {
     static UI_CLOSURES: RefCell<Vec<Closure<dyn FnMut(Event)>>> = RefCell::new(Vec::new());
+    static LAST_SCREEN: RefCell<String> = const { RefCell::new(String::new()) };
     static LAST_ANIMATED_DRAW_SEQ: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -145,18 +146,23 @@ pub fn render() {
 
     clear_closures();
 
-    let (html, view, phase, has_card) = with_app_ref(|app| {
+    let (html, view, phase, has_card, screen) = with_app_ref(|app| {
         let animate_ball = should_animate_ball_reveal(app);
         let html = match app.view {
             AppView::Home => build_home_html(app),
             AppView::Room => build_room_html(app, animate_ball),
         };
-        (html, app.view, app.phase, app.my_card.is_some())
+        let screen = format!("{:?}{:?}{:?}", app.view, app.phase, app.current_tab());
+        (html, app.view, app.phase, app.my_card.is_some(), screen)
     })
     .unwrap_or_default();
 
     let focus = focused_control(&doc);
     root.set_inner_html(&html);
+    // Tela nova começa do topo: herdar a rolagem da anterior cortava o começo dela.
+    if LAST_SCREEN.replace(screen.clone()) != screen {
+        window.scroll_to_with_x_and_y(0.0, 0.0);
+    }
     if let Some(el) = focus.and_then(|sel| doc.query_selector(&sel).ok().flatten()) {
         if let Ok(el) = el.dyn_into::<HtmlElement>() {
             let _ = el.focus();
@@ -438,11 +444,6 @@ fn build_home_html(app: &App) -> String {
         "Entrar na sala"
     };
     let disabled_attr = if app.connecting { "disabled" } else { "" };
-    let checked_attr = if app.host_wants_card_on_create {
-        "checked"
-    } else {
-        ""
-    };
 
     let tab_join_active = if app.home_tab == HomeTab::Join { "active" } else { "" };
     let tab_create_active = if app.home_tab == HomeTab::Create { "active" } else { "" };
@@ -546,11 +547,6 @@ fn build_home_html(app: &App) -> String {
                         <label class="field-group" for="input-create-name">
                             <span>Seu nome</span>
                             <input id="input-create-name" type="text" maxlength="24" placeholder="Ex: Ana Paula" value="{name_esc}" autocomplete="name" />
-                        </label>
-
-                        <label class="checkbox-row" for="chk-host-card">
-                            <input id="chk-host-card" type="checkbox" {checked_attr} />
-                            <span>Também quero uma cartela para jogar</span>
                         </label>
 
                         <button id="btn-create-room" class="btn btn-primary btn-lg" {disabled_attr}>
@@ -790,6 +786,7 @@ fn build_room_html(app: &App, animate_ball: bool) -> String {
                 build_players_panel(app),
             ),
         };
+        let slide = consume_slide_class(app);
         let html = format!(
             r#"{rail}
             {tabs}
@@ -798,12 +795,17 @@ fn build_room_html(app: &App, animate_ball: bool) -> String {
             </div>"#,
             rail = build_live_ball_rail(app, animate_ball),
             tabs = build_room_tabs_html(app),
-            slide = consume_slide_class(app),
         );
-        let cls = if tab == RoomTab::Card && app.my_card.is_some() {
-            "is-tabbed is-card-fit"
-        } else {
-            "is-tabbed"
+        // A faixa da bola da vez não existe na aba do globo: vindo de lá, entra junto com a aba.
+        let rail_enters = !slide.is_empty()
+            && web_sys::window()
+                .and_then(|w| w.document())
+                .is_some_and(|d| d.get_element_by_id("ball-rail").is_none());
+        let cls = match (tab == RoomTab::Card && app.my_card.is_some(), rail_enters) {
+            (true, true) => "is-tabbed is-card-fit rail-enter",
+            (true, false) => "is-tabbed is-card-fit",
+            (false, true) => "is-tabbed rail-enter",
+            (false, false) => "is-tabbed",
         };
         (cls, html)
     };
@@ -1023,12 +1025,7 @@ fn build_room_tabs_html(app: &App) -> String {
 
 fn build_card_tab_html(app: &App) -> String {
     let Some(card) = app.my_card.as_ref() else {
-        return r#"<section class="panel-card spectator-card">
-            <h3>Você está só apresentando</h3>
-            <p>Quer jogar também?</p>
-            <button id="btn-toggle-host-card" class="btn btn-primary btn-lg">Pegar uma cartela</button>
-        </section>"#
-            .to_string();
+        return String::new();
     };
     let lobby_bar = if app.phase != GamePhase::Lobby {
         String::new()
@@ -1250,21 +1247,27 @@ fn build_table_html(app: &App, animate_ball: bool) -> String {
 }
 
 fn build_lobby_controls(app: &App) -> String {
-    let toggle_card_label = if app.my_card.is_some() {
-        "Só apresentar, sem cartela"
-    } else {
-        "Pegar uma cartela"
+    let plays = app.my_card.is_some();
+    let choice = |id: &str, label: &str, on: bool| {
+        format!(
+            r#"<button id="{id}" class="role-choice {cls}" role="radio" aria-checked="{on}">{label}</button>"#,
+            cls = if on { "active" } else { "" },
+        )
     };
     format!(
         r#"<section class="panel-card lobby-control-card">
             <h2>Como se ganha?</h2>
             <div class="lobby-actions-grid">
                 {mode_picker}
+                <div class="role-choices" role="radiogroup" aria-label="Você vai jogar também?">
+                    {present}{play}
+                </div>
                 <button id="btn-start-game" class="btn btn-primary btn-xl btn-full">Começar partida</button>
-                <button id="btn-toggle-host-card" class="btn btn-ghost btn-full">{toggle_card_label}</button>
             </div>
         </section>"#,
         mode_picker = build_mode_picker_html("btn-lobby-mode", app.mode),
+        present = choice("btn-host-present", "Só apresentar", !plays),
+        play = choice("btn-host-play", "Quero uma cartela", plays),
     )
 }
 
@@ -1380,11 +1383,6 @@ fn build_caller_panel(app: &App, animate_ball: bool) -> String {
         } else {
             "Sortear bola"
         };
-        let host_grab_card = if app.my_card.is_none() {
-            r#"<button id="btn-toggle-host-card" class="btn btn-soft btn-full">Pegar uma cartela</button>"#
-        } else {
-            ""
-        };
         let auto_0 = if app.auto_draw_secs == 0 { "active" } else { "" };
         let auto_5 = if app.auto_draw_secs == 5 { "active" } else { "" };
         let auto_8 = if app.auto_draw_secs == 8 { "active" } else { "" };
@@ -1402,7 +1400,6 @@ fn build_caller_panel(app: &App, animate_ball: bool) -> String {
                         <button id="btn-auto-8" class="seg-btn {auto_8}">8s</button>
                     </div>
                 </div>
-                {host_grab_card}
             </div>"#
         )
     } else {
@@ -1711,15 +1708,6 @@ fn bind_home_events(doc: &Document) {
                 let upper = input.value().to_uppercase();
                 input.set_value(&upper);
                 with_app(|app| app.join_code_input = upper);
-            }
-        }
-    });
-
-    add_listener(doc, "chk-host-card", "change", |e| {
-        if let Some(target) = e.target() {
-            if let Ok(chk) = target.dyn_into::<HtmlInputElement>() {
-                let checked = chk.checked();
-                with_app(|app| app.host_wants_card_on_create = checked);
             }
         }
     });
@@ -2086,8 +2074,11 @@ fn bind_room_events(doc: &Document, phase: GamePhase, has_card: bool) {
         with_app(|app| app.start_game());
     });
 
-    add_listener(doc, "btn-toggle-host-card", "click", |_| {
-        with_app(|app| app.toggle_host_card());
+    add_listener(doc, "btn-host-present", "click", |_| {
+        with_app(|app| app.set_host_card(false));
+    });
+    add_listener(doc, "btn-host-play", "click", |_| {
+        with_app(|app| app.set_host_card(true));
     });
 
     add_listener(doc, "btn-regen-card", "click", |_| {

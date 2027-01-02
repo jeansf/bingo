@@ -541,25 +541,6 @@ input,
   text-transform: uppercase;
 }
 
-.checkbox-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 12px;
-  border-radius: var(--radius-sm);
-  background: var(--paper-2);
-  cursor: pointer;
-  font-size: 0.93rem;
-  font-weight: 600;
-  user-select: none;
-}
-
-.checkbox-row input {
-  width: 20px;
-  height: 20px;
-  accent-color: var(--green);
-}
-
 .home-footer {
   margin-top: 24px;
   text-align: center;
@@ -914,15 +895,29 @@ input,
   min-height: 60dvh;
 }
 
-.slide-from-right { animation: slideFromRight 0.24s cubic-bezier(0.22, 1, 0.36, 1); }
-.slide-from-left { animation: slideFromLeft 0.24s cubic-bezier(0.22, 1, 0.36, 1); }
+.slide-from-right { animation: slideFromRight 0.22s cubic-bezier(0.22, 1, 0.36, 1); }
+.slide-from-left { animation: slideFromLeft 0.22s cubic-bezier(0.22, 1, 0.36, 1); }
+.rail-enter .ball-rail { animation: railEnter 0.22s cubic-bezier(0.22, 1, 0.36, 1); }
 
 @keyframes slideFromRight {
-  from { opacity: 0.4; transform: translateX(34px); }
+  from { opacity: 0.5; transform: translateX(28px); }
 }
 
 @keyframes slideFromLeft {
-  from { opacity: 0.4; transform: translateX(-34px); }
+  from { opacity: 0.5; transform: translateX(-28px); }
+}
+
+@keyframes railEnter {
+  from { opacity: 0.5; transform: translateY(-10px); }
+}
+
+/* O conteúdo que desliza (na troca de aba ou seguindo o dedo) não pode alargar a página:
+   no celular isso aumentava a área visível e a barra de abas sumia durante a animação. */
+@media (max-width: 1023px) {
+  .page-shell {
+    overflow-x: hidden;
+    overflow-x: clip;
+  }
 }
 
 /* ---------- Cartela + botão BINGO!: sempre cabem na tela, sem rolagem ----------
@@ -1434,22 +1429,6 @@ input,
   background: rgba(247, 183, 51, 0.16);
 }
 
-.spectator-card {
-  max-width: 420px;
-  margin: 8px auto 0;
-  padding: 28px 20px;
-  text-align: center;
-}
-
-.spectator-card h3 {
-  font-size: 1.4rem;
-}
-
-.spectator-card p {
-  margin: 4px 0 18px;
-  color: var(--ink-2);
-}
-
 /* ---------- Globo e sorteio ---------- */
 .draw-tab-grid {
   display: grid;
@@ -1657,6 +1636,33 @@ input,
 .waiting-panel p + p {
   margin-top: 10px;
   color: var(--ink-2);
+}
+
+.role-choices {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+  padding: 4px;
+  border-radius: 999px;
+  background: var(--paper-2);
+}
+
+.role-choice {
+  min-height: 42px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink-2);
+  font-size: 0.9rem;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.role-choice.active {
+  background: var(--green);
+  color: #fff;
+  box-shadow: 0 2px 5px rgba(20, 60, 40, 0.3);
 }
 
 .lobby-actions-grid {
@@ -2455,7 +2461,8 @@ body {
   .wait-dots i,
   .tab-dot-alert,
   .slide-from-right,
-  .slide-from-left {
+  .slide-from-left,
+  .rail-enter .ball-rail {
     animation: none !important;
   }
 }
