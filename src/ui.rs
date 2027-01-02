@@ -1134,7 +1134,9 @@ fn build_playing_dock(app: &App, card: &BingoCard) -> String {
     let (mode, drawn) = (app.mode, &app.drawn_numbers);
     let missing = card.remaining_to_win(drawn, mode);
     let one_away = card.one_away_cells(drawn, mode);
+    let sending = app.pending_claim && missing == 0;
     let (status, status_cls) = match missing {
+        0 if sending => ("Vai quando a conexão voltar".to_string(), "status-ready"),
         0 => ("Fechou! Grite BINGO!".to_string(), "status-ready"),
         1 => {
             let mut nums: Vec<String> =
@@ -1160,11 +1162,13 @@ fn build_playing_dock(app: &App, card: &BingoCard) -> String {
                 <span class="rem-badge {status_cls}" role="status">{status}</span>
                 <button id="btn-cycle-marker" class="marker-cycle" title="Trocar marcador" aria-label="Marcador: {marker}. Trocar">{sample}</button>
             </div>
-            <button id="btn-claim-bingo" class="btn-bingo {ready_cls}">BINGO!</button>
+            <button id="btn-claim-bingo" class="btn-bingo {ready_cls}" {disabled}>{label}</button>
         </div>"#,
         marker = app.marker.label(),
         sample = marker_sample(app.marker),
-        ready_cls = if missing == 0 { "btn-bingo-ready" } else { "btn-bingo-idle" },
+        ready_cls = if missing == 0 && !sending { "btn-bingo-ready" } else { "" },
+        disabled = if missing == 0 && !sending { "" } else { "disabled" },
+        label = if sending { "Enviando..." } else { "BINGO!" },
     )
 }
 

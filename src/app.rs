@@ -358,6 +358,12 @@ fn install_lifecycle_listeners() {
                     app.home_error = None;
                     true
                 } else {
+                    // Abriram o convite de outra sala nesta aba: trocar só o `#` não recarrega.
+                    if code != app.room_code {
+                        if let Some(window) = web_sys::window() {
+                            let _ = window.location().reload();
+                        }
+                    }
                     false
                 }
             })
@@ -672,6 +678,7 @@ impl App {
             }
         }
         self.view = AppView::Room;
+        show_room_in_url(Some(&self.room_code));
         render_now();
         self.start_networking(true);
     }
@@ -910,6 +917,7 @@ impl App {
         self.my_id = assigned_id;
         self.connecting = false;
         self.view = AppView::Room;
+        show_room_in_url(Some(&self.room_code));
         self.sync_host_self_record();
         self.rebuild_public_players();
         self.persist_host_session(true);
@@ -1002,6 +1010,7 @@ impl App {
         self.roll_gen += 1;
         self.unseen_card_hit = false;
         self.view = AppView::Room;
+        show_room_in_url(Some(&self.room_code));
         render_now();
         self.start_networking(true);
     }
@@ -1117,6 +1126,7 @@ impl App {
         self.connecting = false;
         self.host_left = false;
         self.view = AppView::Room;
+        show_room_in_url(Some(&self.room_code));
         self.persist_player_session(true);
         let card = self.my_card.as_ref();
         self.send_to_host(&ClientToHost::Join {
@@ -1199,6 +1209,7 @@ impl App {
         if self.role == Role::Host {
             self.persist_host_session(false);
             self.broadcast(&HostToClient::HostLeft);
+            show_room_in_url(None);
         } else if self.role == Role::Player {
             clear_player_session();
             self.send_to_host(&ClientToHost::Leave);
@@ -1474,26 +1485,20 @@ impl App {
             return;
         };
 
+        // O botão só acende com a cartela fechada; isto cobre o BINGO! que ficou na fila
+        // e volta a ser enviado quando a rodada já é outra.
+        let Some(win) = card.check_win(&self.drawn_numbers, self.mode) else {
+            return;
+        };
+
         if self.role == Role::Host {
-            match card.check_win(&self.drawn_numbers, self.mode) {
-                Some(win) => {
-                    self.approve_winner(
-                        self.my_id.clone(),
-                        self.my_name.trim().to_string(),
-                        win.pattern_label,
-                        win.winning_indices,
-                        card,
-                    );
-                }
-                None => {
-                    audio::play_invalid_sound(self.muted);
-                    self.push_toast(
-                        "warning",
-                        "Ainda não deu Bingo",
-                        format!("Complete: {} usando apenas números sorteados.", self.mode.label()),
-                    );
-                }
-            }
+            self.approve_winner(
+                self.my_id.clone(),
+                self.my_name.trim().to_string(),
+                win.pattern_label,
+                win.winning_indices,
+                card,
+            );
             render_now();
         } else {
             let sent = self.is_connected()
@@ -1504,11 +1509,7 @@ impl App {
                 });
             if !sent {
                 self.pending_claim = true;
-                self.push_toast(
-                    "warning",
-                    "Sem conexão no momento",
-                    "Seu BINGO! será enviado assim que a sala reconectar.",
-                );
+                render_now();
             }
         }
     }
@@ -1876,6 +1877,13 @@ fn handle_host_incoming_message(peer_key: &str, raw: &str) {
                         if let Ok(json) = serde_json::to_string(&reject) {
                             app.peer.send_to(peer_key, &json);
                         }
+                        // Quem errou estava com a rodada desatualizada: o estado certo apaga o botão.
+                        let sync = HostToClient::StateSync {
+                            state: app.build_public_state(),
+                        };
+                        if let Ok(json) = serde_json::to_string(&sync) {
+                            app.peer.send_to(peer_key, &json);
+                        }
                     }
                 }
             }
@@ -1968,10 +1976,8 @@ fn handle_client_incoming_message(raw: &str) {
                 audio::play_bingo_fanfare(app.muted);
                 audio::launch_confetti();
             }
-            HostToClient::BingoRejected { reason } => {
-                audio::play_invalid_sound(app.muted);
-                app.push_toast("warning", "Bingo recusado", reason);
-            }
+            // O estado que o dono manda em seguida já apaga o botão.
+            HostToClient::BingoRejected { .. } => {}
             HostToClient::Error { message } => {
                 app.push_toast("error", "Aviso da sala", message);
             }
@@ -2237,9 +2243,23 @@ fn clear_player_session() {
     }
 }
 
+/// Deixa `#CODIGO` no endereço de quem está na sala (ou limpa), sem criar histórico.
+fn show_room_in_url(room_code: Option<&str>) {
+    let url = share_url_for_room(room_code.unwrap_or_default());
+    let url = url.trim_end_matches('#');
+    if let Some(window) = web_sys::window() {
+        if window.location().href().is_ok_and(|now| now == url) {
+            return;
+        }
+        if let Ok(history) = window.history() {
+            let _ = history.replace_state_with_url(&JsValue::NULL, "", Some(url));
+        }
+    }
+}
+
 pub fn share_url_for_room(room_code: &str) -> String {
     let Some(window) = web_sys::window() else {
-        return format!("?{}", room_code);
+        return format!("#{}", room_code);
     };
     let loc = window.location();
     let origin = loc.origin().unwrap_or_default();
@@ -2250,7 +2270,7 @@ pub fn share_url_for_room(room_code: &str) -> String {
     if !pathname.ends_with('/') {
         pathname.push('/');
     }
-    format!("{}{}?{}", origin, pathname, room_code)
+    format!("{}{}#{}", origin, pathname, room_code)
 }
 
 impl App {
