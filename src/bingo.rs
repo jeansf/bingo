@@ -135,6 +135,20 @@ impl BingoCard {
         Self { numbers, marked }
     }
 
+    /// Cartela em branco com números vindos de outro aparelho, ou `None` se não forem válidos.
+    pub fn from_numbers(numbers: [u8; 25]) -> Option<Self> {
+        let valid = numbers.iter().enumerate().all(|(i, &n)| {
+            if i == 12 {
+                return n == 0;
+            }
+            let start = (i % 5) as u8 * 15;
+            n > start && n <= start + 15 && numbers.iter().filter(|&&m| m == n).count() == 1
+        });
+        let mut marked = [false; 25];
+        marked[12] = true;
+        valid.then_some(Self { numbers, marked })
+    }
+
     pub fn marked_count(&self) -> u8 {
         self.marked.iter().filter(|&&m| m).count() as u8
     }

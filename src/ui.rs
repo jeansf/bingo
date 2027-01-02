@@ -1035,9 +1035,10 @@ fn build_card_station(app: &App, card: &BingoCard) -> String {
     };
     format!(
         r#"<div class="card-station">
-            <div class="card-fit">{paper}{wait}</div>
+            <div class="card-fit {dealing}">{paper}{wait}</div>
             {dock}
-        </div>"#
+        </div>"#,
+        dealing = if app.awaiting_card { "is-dealing" } else { "" },
     )
 }
 

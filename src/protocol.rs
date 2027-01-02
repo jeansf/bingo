@@ -5,7 +5,8 @@ use crate::bingo::{BingoCard, BingoMode, GamePhase};
 /// Versão do protocolo P2P. Campos novos usam `serde(default)` e mensagens desconhecidas são
 /// ignoradas, então abas antigas (cache) e novas convivem na mesma sala.
 /// 2 = heartbeat (Ping/Pong), identidade estável de jogador e avisos de saída.
-pub const PROTOCOL_VERSION: u8 = 2;
+/// 3 = o dono distribui as cartelas (`RequestCard`/`DealCard`).
+pub const PROTOCOL_VERSION: u8 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlayerSummary {
@@ -57,12 +58,21 @@ pub enum ClientToHost {
         /// Identifica o navegador entre reconexões. Vazio em clientes antigos.
         #[serde(default)]
         client_id: String,
+        /// Números da cartela que já é do jogador. Sem eles, `wants_card` pede uma ao dono.
+        #[serde(default)]
+        numbers: Option<[u8; 25]>,
+        #[serde(default)]
+        wants_card: bool,
     },
     UpdateProgress {
         player_id: String,
         marked_count: u8,
         remaining_to_win: usize,
+        #[serde(default)]
+        numbers: Option<[u8; 25]>,
     },
+    /// Trocar de cartela na sala de espera.
+    RequestCard,
     ClaimBingo {
         player_id: String,
         player_name: String,
@@ -101,6 +111,9 @@ pub enum HostToClient {
     RoundReset {
         state: PublicRoomState,
     },
+    DealCard {
+        numbers: [u8; 25],
+    },
     BingoApproved {
         state: PublicRoomState,
     },
@@ -126,10 +139,11 @@ mod tests {
     #[test]
     fn accepts_messages_from_previous_version() {
         let join = r#"{"type":"Join","player_id":"p","name":"Ana","has_card":true,"marked_count":1,"remaining_to_win":4}"#;
-        let Ok(ClientToHost::Join { client_id, .. }) = serde_json::from_str(join) else {
+        let Ok(ClientToHost::Join { client_id, numbers, wants_card, .. }) = serde_json::from_str(join) else {
             panic!("Join antigo deveria ser aceito");
         };
         assert!(client_id.is_empty());
+        assert!(numbers.is_none() && !wants_card);
 
         let sync = r#"{"type":"StateSync","state":{"room_code":"ABCDEF","host_name":"Ana","phase":"Lobby","mode":"FullCard","drawn_numbers":[],"current_number":null,"players":[{"id":"h","name":"Ana","is_host":true,"has_card":true,"marked_count":1,"remaining_to_win":24,"connected":true}],"winner":null}}"#;
         let Ok(HostToClient::StateSync { state }) = serde_json::from_str(sync) else {

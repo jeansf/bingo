@@ -17,6 +17,7 @@ Jogo de Bingo multiplayer P2P em tempo real rodando diretamente no navegador com
 - **Marcadores 3D sobre a cartela**: ficha, bola, moeda, feijão ou carimbo, que caem, quicam e fazem sombra no papel (`src/scene/marks.rs`). A escolha fica guardada no aparelho (`src/marker.rs`); sem WebGL2, entram versões em CSS.
 - **"Pela boa"**: quando falta um número, a casa fica destacada e a lista de jogadores mostra quem está mais perto.
 - **Marcação manual validada**: o jogador clica para marcar sua cartela; o motor em WebAssembly impede marcar números que ainda não foram sorteados e valida o Bingo (Linha/Coluna/Diagonal ou Cartela Cheia).
+- **Cartelas que empatam menos** (`src/deal.rs`): o dono entrega a cada pessoa, na entrada, na troca e a cada rodada, a cartela que menos fecha na mesma bola que as outras da sala. Nunca há duas cartelas iguais, e até três não repetem número nenhum.
 - **Convite fácil**: QR code gerado localmente, link direto e compartilhamento nativo do celular.
 - **100% WebAssembly**: lógica do jogo, geração de cartelas, protocolo P2P, áudio, física, renderização 3D e interface DOM rodam no módulo `.wasm`.
 
